@@ -1,0 +1,8 @@
+*.o
+/ss_mpp_motiond
+/build/
+/dist/
+*.rknn
+*.so
+*.so.*
+.DS_Store

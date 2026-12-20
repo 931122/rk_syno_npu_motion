@@ -1,0 +1,58 @@
+From: rk_syno_npu_motion
+Subject: [PATCH] osal/hal: fallback to DRM uncached allocator when dma_heap lacks uncached nodes
+
+On upstream-based Linux 5.10 kernels that only expose cached
+/dev/dma_heap/system (without Rockchip's /dev/dma_heap/system-uncached),
+MPP's dma_heap allocator remaps uncached requests to cached system heap.
+Because hal_h265d_vdpu34x and hal_h264d_vdpu34x do not flush bitstream
+buffers (and upstream heap-helpers.c end_cpu_access only syncs active
+attachments), RK3566/RK3568 rkvdec2 frequently reads stale cache lines
+and fails with RKVDEC_ERROR_STA (0x17) -> force_dequeue -> cru reset.
+
+Fix:
+1. Require /dev/dma_heap/system-uncached or /dev/dma_heap/cma-uncached
+   before selecting the dma_heap allocator, falling back cleanly to
+   Rockchip DRM uncached allocator (/dev/dri/card0) otherwise.
+2. Also call mpp_buffer_sync_end() on bitstream buffers in vdpu34x
+   h265d/h264d HALs as defense-in-depth.
+
+--- a/osal/mpp_runtime.cpp
++++ b/osal/mpp_runtime.cpp
+@@ -88,7 +88,9 @@ MppRuntimeService::MppRuntimeService()
+     allocator_valid[MPP_BUFFER_TYPE_DRM] =
+         !access("/dev/dri/renderD128", F_OK | R_OK | W_OK) ||
+         !access("/dev/dri/card0", F_OK | R_OK | W_OK);
+-    allocator_valid[MPP_BUFFER_TYPE_DMA_HEAP] = !access("/dev/dma_heap", F_OK | R_OK);
++    allocator_valid[MPP_BUFFER_TYPE_DMA_HEAP] =
++        !access("/dev/dma_heap/system-uncached", F_OK | R_OK) ||
++        !access("/dev/dma_heap/cma-uncached", F_OK | R_OK);
+ 
+     if (!allocator_valid[MPP_BUFFER_TYPE_ION] &&
+         !allocator_valid[MPP_BUFFER_TYPE_DRM] &&
+--- a/mpp/hal/rkdec/h265d/hal_h265d_vdpu34x.c
++++ b/mpp/hal/rkdec/h265d/hal_h265d_vdpu34x.c
+@@ -1137,6 +1137,8 @@ static MPP_RET hal_h265d_vdpu34x_gen_regs(void *hal, HalTaskInfo *syn)
+                       (Vdpu34xRcbInfo*)reg_ctx->rcb_info);
+     vdpu34x_setup_statistic(&hw_regs->common, &hw_regs->statistic);
+     mpp_buffer_sync_end(reg_ctx->bufs);
++    if (streambuf)
++        mpp_buffer_sync_end(streambuf);
+ 
+     return ret;
+ }
+--- a/mpp/hal/rkdec/h264d/hal_h264d_vdpu34x.c
++++ b/mpp/hal/rkdec/h264d/hal_h264d_vdpu34x.c
+@@ -1003,6 +1003,13 @@ MPP_RET vdpu34x_h264d_gen_regs(void *hal, HalTaskInfo *task)
+                       ctx->rcb_info);
+     vdpu34x_setup_statistic(&regs->common, &regs->statistic);
+     mpp_buffer_sync_end(ctx->bufs);
++    {
++        MppBuffer str_buf = NULL;
++        mpp_buf_slot_get_prop(p_hal->packet_slots, task->dec.input,
++                              SLOT_BUFFER, &str_buf);
++        if (str_buf)
++            mpp_buffer_sync_end(str_buf);
++    }
+ 
+ __RETURN:
+     return ret = MPP_OK;
