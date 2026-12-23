@@ -6,7 +6,27 @@
 
 > 本项目不修改任何 Surveillance Station 二进制文件，不绕过任何授权机制。
 
-## 一键安装（推荐）
+## 安装方式
+
+### 方式一：DSM 7 套件中心 SPK 安装（推荐，含 Web 配置与状态面板）
+
+从 [GitHub Releases](https://github.com/931122/rk_syno_npu_motion/releases/latest) 下载 `RKNPUMotion-aarch64-*.spk`，打开 DSM **套件中心 → 手动安装** 上传即可：
+
+- 在套件中心直接**启动 / 停用 / 升级 / 卸载**，点击桌面图标 **「RK NPU 监控检测」**（复用 DSM 5000/5001 端口，自动走 DSM 管理员登录态、HTTPS 与反向代理，无需开新端口）；
+- 网页界面支持实时可视化调整所有参数并**秒级热重载**（`SIGHUP` + 配置文件监听）：
+  - 启用/暂停总开关、检测后端（`auto` / `rknn` / `diff`）、目标识别类别勾选（人/车/宠物/全类别/自定义）；
+  - RGA2 硬件加速开关、帧差预过滤开关、帧差采样间隔（`diff_interval_ms`）、NPU 推理间隔（`npu_interval_ms`）、亮度阈值；
+  - 跟随群晖原生灵敏度/阈值/40×30 蓝框，或手动覆盖全局置信度 / 帧差比例 / NMS；
+  - 事件时长、冷却时间、RecLog 写回延迟、实时查看每路摄像头帧率/耗时/命中记录、NPU 频率温度与实时日志。
+- **权限说明**：
+  - 使用新版 [`rk_syno_pack`](https://github.com/931122/rk_syno_pack) 镜像已自动预置最小权限封装（`/usr/local/libexec/rk-npu-motion-ctl` + `/etc/sudoers.d/rk-npu-motion`），安装 SPK 后**零命令行开箱即用**；
+  - 旧系统首次安装 SPK 后，打开桌面应用会自动提示执行一次初始化命令（SSH 或 DSM 任务计划以 root 运行一次，运行后检测进程会自动降权至非 root 的 `SurveillanceStation` 用户并清理旧版脚本钩子）：
+
+```sh
+sudo sh /var/packages/RKNPUMotion/target/bin/rk-npu-motion-setup.sh
+```
+
+### 方式二：命令行一键安装（无 SPK 轻量模式）
 
 在 DSM SSH 终端执行以下命令即可自动下载最新 GitHub Release 预编译包（已包含 `ss_mpp_motiond`、打过 DMA 缓存补丁的 `librockchip_mpp.so`、`librknnrt.so`、`yolov5s-640-640.rknn` 模型与 `systemd` 套件钩子）并自动生效：
 
@@ -23,7 +43,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/931122/rk_syno_n
 指定安装某个版本或安装后暂不自动重启套件：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/931122/rk_syno_npu_motion/main/install.sh | sudo VERSION=v1.0.0 sh
+curl -fsSL https://raw.githubusercontent.com/931122/rk_syno_npu_motion/main/install.sh | sudo VERSION=v1.2.0 sh
 curl -fsSL https://raw.githubusercontent.com/931122/rk_syno_npu_motion/main/install.sh | sudo sh -s -- install --no-restart
 ```
 

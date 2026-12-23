@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RK NPU 监控检测</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="images/icon_48.png" alt="" class="brand-icon" width="36" height="36">
+        <div>
+          <h1>RK NPU 监控检测</h1>
+          <p class="subtitle">Rockchip MPP + RGA2 零拷贝 + RKNPU 智能动作检测中心 <span id="version-badge" class="badge badge-neutral">v1.2.0</span></p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="service-pill" class="status-pill status-unknown" role="status" aria-live="polite">检测中…</span>
+        <button type="button" id="btn-refresh" class="btn btn-secondary">刷新</button>
+        <a href="index.html" target="_blank" rel="noopener" class="btn btn-ghost" title="在新标签页全屏打开">新窗口</a>
+      </div>
+    </header>
+
+    <div id="auth-banner" class="alert alert-warning" hidden role="alert">
+      <div class="alert-body">
+        <strong>需要完成一次性权限初始化</strong>
+        <p>DSM 7 禁止第三方套件以 root 身份安装，而 Surveillance Station 数据库为 <code>0600</code>。请通过 SSH 或 DSM「控制面板 → 任务计划（以 root 运行一次）」执行下方命令完成最小权限授权（仅允许启停检测进程）：</p>
+        <div class="cmd-box">
+          <code id="setup-cmd">sudo sh /var/packages/RKNPUMotion/target/bin/rk-npu-motion-setup.sh</code>
+          <button type="button" id="btn-copy-cmd" class="btn btn-sm btn-primary">复制命令</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+    <nav class="tablist" role="tablist" aria-label="功能分区">
+      <button type="button" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" class="tab active">概览与摄像头</button>
+      <button type="button" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" class="tab">检测参数配置</button>
+      <button type="button" role="tab" id="tab-logs" aria-selected="false" aria-controls="panel-logs" class="tab">运行日志</button>
+    </nav>
+
+    <main class="main-content">
+      <!-- Panel 1: Overview & Cameras -->
+      <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" class="panel">
+        <div class="cards-grid">
+          <article class="card">
+            <div class="card-head">
+              <h2>引擎状态</h2>
+              <span id="card-pid" class="muted">PID: -</span>
+            </div>
+            <div class="metric-main" id="metric-state">未运行</div>
+            <div class="metric-sub" id="metric-uptime">等待状态同步…</div>
+            <div class="card-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-ctl="start">启动</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-ctl="restart">重启</button>
+              <button type="button" class="btn btn-sm btn-danger" data-ctl="stop">停止</button>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h2>硬件加速通路</h2>
+              <span class="muted">DMA-BUF</span>
+            </div>
+            <div class="chip-list" id="hw-chips">
+              <span class="badge badge-neutral">MPP</span>
+              <span class="badge badge-neutral">RGA2</span>
+              <span class="badge badge-neutral">DMA32</span>
+            </div>
+            <div class="metric-sub" id="metric-mode">检测模式：-</div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h2>NPU / VDEC 与温度</h2>
+              <span id="metric-temp" class="badge badge-neutral">-- °C</span>
+            </div>
+            <div class="metric-main" id="metric-npu">-- MHz</div>
+            <div class="metric-sub" id="metric-vdec">VDEC: -- MHz</div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h2>活跃路数与内存</h2>
+              <span class="muted">可用内存</span>
+            </div>
+            <div class="metric-main" id="metric-workers">0 路托管中</div>
+            <div class="metric-sub" id="metric-mem">内存：-- / -- MiB</div>
+          </article>
+        </div>
+
+        <article class="card table-card">
+          <div class="card-head">
+            <h2>摄像头实时状态</h2>
+            <span class="muted">在 Surveillance Station 网页「编辑 → 事件检测 → 动作」设为“按 Surveillance Station”即可自动托管</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">ID</th>
+                  <th scope="col">摄像头名称</th>
+                  <th scope="col">检测来源</th>
+                  <th scope="col">托管状态</th>
+                  <th scope="col">视频流</th>
+                  <th scope="col">加速</th>
+                  <th scope="col">已解码 / NPU / 命中</th>
+                  <th scope="col">最近耗时</th>
+                  <th scope="col">最近识别</th>
+                </tr>
+              </thead>
+              <tbody id="cameras-tbody">
+                <tr><td colspan="9" class="empty-cell">正在加载摄像头状态…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- Panel 2: Settings Form -->
+      <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" class="panel" hidden>
+        <form id="settings-form" action="api.cgi?action=save" method="POST" aria-label="检测参数配置">
+          <fieldset class="card form-section">
+            <legend>基础与目标识别</legend>
+            <div class="form-grid">
+              <div class="field-check full-span">
+                <input type="checkbox" id="cfg-enabled" name="enabled">
+                <label for="cfg-enabled">
+                  <strong>启用智能动作检测</strong>
+                  <span class="hint">关闭后将暂停所有摄像头检测进程（0% NPU/VDEC 占用），随时可重新开启</span>
+                </label>
+              </div>
+
+              <div class="field">
+                <label for="cfg-detector">检测后端</label>
+                <select id="cfg-detector" name="detector">
+                  <option value="auto">自动（优先 RKNPU YOLOv5s，无模型回退帧差）</option>
+                  <option value="rknn">强制 RKNPU（YOLOv5s 目标识别）</option>
+                  <option value="diff">仅帧差（不调用 NPU）</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="cfg-classes-preset">目标类别快捷预设</label>
+                <select id="cfg-classes-preset" name="classes_preset">
+                  <option value="person,bicycle,car,motorcycle,bus,truck,cat,dog">安防默认（人 / 车辆 / 猫狗）</option>
+                  <option value="person">仅人形（最抗误报）</option>
+                  <option value="person,bicycle,car,motorcycle,bus,truck">人 + 车辆</option>
+                  <option value="all">全部 80 类 COCO 物体</option>
+                  <option value="custom">自定义勾选 / 输入</option>
+                </select>
+              </div>
+
+              <div class="field full-span">
+                <label>常见目标快捷勾选</label>
+                <div class="class-checkboxes" id="class-checkboxes"></div>
+              </div>
+
+              <div class="field full-span">
+                <label for="cfg-classes">目标类别列表（逗号分隔英文 COCO 标签，或填 <code>all</code>）</label>
+                <input type="text" id="cfg-classes" name="classes" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="card form-section">
+            <legend>硬件加速与多路性能调优</legend>
+            <div class="form-grid">
+              <div class="field-check">
+                <input type="checkbox" id="cfg-rga" name="rga">
+                <label for="cfg-rga">
+                  <strong>启用 RGA2 硬件加速与零拷贝</strong>
+                  <span class="hint">将帧差降采样、NV12→RGB 缩放与缩略图卸载到 /dev/rga（大幅降低 CPU 并提速 3×）</span>
+                </label>
+              </div>
+
+              <div class="field-check">
+                <input type="checkbox" id="cfg-prefilter" name="prefilter">
+                <label for="cfg-prefilter">
+                  <strong>启用亮度帧差预过滤</strong>
+                  <span class="hint">画面静止时不触发 NPU 推理，强烈建议开启以支持 6–8 路多路并发</span>
+                </label>
+              </div>
+
+              <div class="field">
+                <label for="cfg-diff-interval">帧差采样间隔（毫秒）</label>
+                <input type="number" id="cfg-diff-interval" name="diff_interval_ms" min="0" max="10000" step="50" required aria-describedby="hint-diff-ms">
+                <span id="hint-diff-ms" class="hint">默认 200ms（每秒 5 次）；设为 0 表示每帧检测</span>
+              </div>
+
+              <div class="field">
+                <label for="cfg-npu-interval">NPU 最小推理间隔（毫秒）</label>
+                <input type="number" id="cfg-npu-interval" name="npu_interval_ms" min="0" max="60000" step="50" required aria-describedby="hint-npu-ms">
+                <span id="hint-npu-ms" class="hint">默认 500ms；4–8 路繁忙场景可调至 750–1000ms</span>
+              </div>
+
+              <div class="field">
+                <label for="cfg-threshold">亮度变化阈值（1–255）</label>
+                <input type="number" id="cfg-threshold" name="threshold" min="1" max="255" required aria-describedby="hint-thr">
+                <span id="hint-thr" class="hint">默认 16；值越小对微弱光影变化越敏感</span>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="card form-section">
+            <legend>灵敏度与检测区域策略</legend>
+            <div class="form-grid">
+              <div class="field-check full-span">
+                <input type="checkbox" id="cfg-native" name="use_native_cfg">
+                <label for="cfg-native">
+                  <strong>同步群晖 Surveillance Station 原生设置（推荐）</strong>
+                  <span class="hint">每 10 秒自动热同步每个摄像头在网页中设置的灵敏度、阈值与 40×30 蓝色检测框</span>
+                </label>
+              </div>
+
+              <div class="field-check">
+                <input type="checkbox" id="cfg-conf-explicit" name="conf_explicit">
+                <label for="cfg-conf-explicit">
+                  <strong>手动覆盖全局 NPU 置信度阈值</strong>
+                  <span class="hint">勾选后忽略网页“灵敏度”，统一使用右侧置信度值</span>
+                </label>
+              </div>
+
+              <div class="field">
+                <label for="cfg-conf">NPU 置信度阈值（0.10–0.95）</label>
+                <input type="number" id="cfg-conf" name="conf_threshold" min="0.10" max="0.95" step="0.05" required>
+              </div>
+
+              <div class="field-check">
+                <input type="checkbox" id="cfg-ratio-explicit" name="ratio_explicit">
+                <label for="cfg-ratio-explicit">
+                  <strong>手动覆盖全局帧差面积比例</strong>
+                  <span class="hint">勾选后忽略网页“阈值”，统一使用右侧千分比值</span>
+                </label>
+              </div>
+
+              <div class="field">
+                <label for="cfg-ratio">帧差面积比例（千分比 ‰，1–1000）</label>
+                <input type="number" id="cfg-ratio" name="ratio_permille" min="1" max="1000" required>
+              </div>
+
+              <div class="field">
+                <label for="cfg-nms">NMS 重叠去重阈值（0.10–0.95）</label>
+                <input type="number" id="cfg-nms" name="nms_threshold" min="0.10" max="0.95" step="0.05" required>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="card form-section">
+            <legend>事件回写与日志选项</legend>
+            <div class="form-grid">
+              <div class="field">
+                <label for="cfg-event-sec">事件标记时长（秒）</label>
+                <input type="number" id="cfg-event-sec" name="event_seconds" min="1" max="300" required>
+              </div>
+
+              <div class="field">
+                <label for="cfg-cooldown">触发冷却时间（秒）</label>
+                <input type="number" id="cfg-cooldown" name="cooldown" min="0" max="3600" required aria-describedby="hint-cd">
+                <span id="hint-cd" class="hint">默认 30 秒；冷却期内自动跳过冗余 NPU 推理与重复写入</span>
+              </div>
+
+              <div class="field">
+                <label for="cfg-write-lag">RecLog 时间轴延迟写回（秒）</label>
+                <input type="number" id="cfg-write-lag" name="write_lag" min="0" max="600" required aria-describedby="hint-lag">
+                <span id="hint-lag" class="hint">默认 40 秒，等待 sscamerad 落盘后补写时间轴橙条</span>
+              </div>
+
+              <div class="field-check">
+                <input type="checkbox" id="cfg-reclog-only" name="reclog_only">
+                <label for="cfg-reclog-only">
+                  <strong>仅标记 RecLog 时间轴</strong>
+                  <span class="hint">勾选后跳过“事件”应用数据库写入与 JPEG 缩略图生成</span>
+                </label>
+              </div>
+
+              <div class="field-check">
+                <input type="checkbox" id="cfg-verbose" name="verbose">
+                <label for="cfg-verbose">
+                  <strong>输出详细调试日志（verbose）</strong>
+                  <span class="hint">排查问题时开启，会记录每帧帧差与 NPU 未命中信息</span>
+                </label>
+              </div>
+            </div>
+          </fieldset>
+
+          <div class="form-footer">
+            <button type="button" id="btn-reset" class="btn btn-secondary">恢复默认参数</button>
+            <button type="submit" id="btn-save" class="btn btn-primary">保存配置并立即热生效</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Panel 3: Logs -->
+      <section id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" class="panel" hidden>
+        <article class="card">
+          <div class="log-toolbar">
+            <search>
+              <label for="log-filter" class="sr-only">过滤日志关键词</label>
+              <input type="search" id="log-filter" placeholder="过滤日志关键词（如 npu hit / cam 1 / rga2）…" autocomplete="off">
+            </search>
+            <div class="log-controls">
+              <label for="log-lines">行数</label>
+              <select id="log-lines">
+                <option value="100">100</option>
+                <option value="200" selected>200</option>
+                <option value="500">500</option>
+              </select>
+              <label class="inline-check">
+                <input type="checkbox" id="log-auto" checked> 自动刷新
+              </label>
+              <button type="button" id="btn-log-refresh" class="btn btn-sm btn-secondary">刷新日志</button>
+            </div>
+          </div>
+          <pre id="log-output" class="log-viewer" aria-live="off">正在加载日志…</pre>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

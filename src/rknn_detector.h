@@ -44,6 +44,7 @@ int rknn_detector_init(struct rknn_detector **out,
 void rknn_detector_destroy(struct rknn_detector *det);
 void rknn_detector_set_conf(struct rknn_detector *det, float conf_threshold);
 struct rk_rga_ctx *rknn_detector_rga_ctx(struct rknn_detector *det);
+bool rknn_detector_is_zero_copy(const struct rknn_detector *det);
 
 int rknn_detector_detect_nv12_dmabuf(struct rknn_detector *det,
 				     int src_fd,

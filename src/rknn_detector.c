@@ -154,7 +154,8 @@ static double monotonic_ms(void)
 static int load_rknn_api(struct rknn_api_syms *api, const char *lib_path)
 {
 	char exe_lib[PATH_MAX];
-	const char *candidates[6];
+	char parent_lib[PATH_MAX];
+	const char *candidates[8];
 	int nr = 0, i;
 	ssize_t len;
 
@@ -168,11 +169,19 @@ static int load_rknn_api(struct rknn_api_syms *api, const char *lib_path)
 
 		exe_lib[len] = '\0';
 		slash = strrchr(exe_lib, '/');
-		if (slash && (size_t)(slash - exe_lib) + 20 < sizeof(exe_lib)) {
-			strcpy(slash, "/lib/librknnrt.so");
-			candidates[nr++] = exe_lib;
+		if (slash) {
+			*slash = '\0';
+			if (snprintf(parent_lib, sizeof(parent_lib),
+				     "%s/../lib/librknnrt.so", exe_lib) <
+			    (int)sizeof(parent_lib))
+				candidates[nr++] = parent_lib;
+			if (strlen(exe_lib) + 20 < sizeof(exe_lib)) {
+				strcat(exe_lib, "/lib/librknnrt.so");
+				candidates[nr++] = exe_lib;
+			}
 		}
 	}
+	candidates[nr++] = "/var/packages/RKNPUMotion/target/lib/librknnrt.so";
 	candidates[nr++] = "/usr/local/ss_mpp_motiond/lib/librknnrt.so";
 	candidates[nr++] = "/usr/local/lib/librknnrt.so";
 	candidates[nr++] = "librknnrt.so";
@@ -508,6 +517,11 @@ void rknn_detector_destroy(struct rknn_detector *det)
 struct rk_rga_ctx *rknn_detector_rga_ctx(struct rknn_detector *det)
 {
 	return det ? det->rga : NULL;
+}
+
+bool rknn_detector_is_zero_copy(const struct rknn_detector *det)
+{
+	return det ? det->zero_copy : false;
 }
 
 void rknn_detector_set_conf(struct rknn_detector *det, float conf_threshold)

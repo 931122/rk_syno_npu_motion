@@ -1,0 +1,8 @@
+#!/bin/sh
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "${SCRIPT_DIR}/common"
+
+if ctl_authorized; then
+	sudo -n "$CTL_BIN" stop >/dev/null 2>&1 || true
+fi
+exit 0

@@ -13,7 +13,7 @@ MPP_LIB ?= $(MPP_PREFIX)/lib
 
 CFLAGS  ?= -O2 -Wall -Wextra
 CPPFLAGS += -Isrc -I$(MPP_INC) -I$(RKNN_INC)
-LDFLAGS  += -L$(MPP_LIB) -Wl,-rpath,'$$ORIGIN/lib:/usr/local/ss_mpp_motiond/lib:/usr/local/lib'
+LDFLAGS  += -L$(MPP_LIB) -Wl,-rpath,'$$ORIGIN/lib:$$ORIGIN/../lib:/var/packages/RKNPUMotion/target/lib:/usr/local/ss_mpp_motiond/lib:/usr/local/lib'
 LDLIBS   += -lrockchip_mpp -lpthread -ldl -lm
 
 TARGET := ss_mpp_motiond

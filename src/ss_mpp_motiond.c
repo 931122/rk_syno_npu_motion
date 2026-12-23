@@ -7,6 +7,7 @@
 #include "ss_native_cfg.h"
 #include "ss_reclog.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -29,10 +30,11 @@
 #include <mpp_packet.h>
 #include <rk_mpi.h>
 
-#define SS_MPP_MOTIOND_VERSION "1.1.0"
+#define SS_MPP_MOTIOND_VERSION "1.2.0"
 #define PROC_SYSVIPC_SHM "/proc/sysvipc/shm"
 #define DEFAULT_PIDFILE "/run/ss_mpp_motiond.pid"
 #define DEFAULT_LOGFILE "/var/log/surveillance/ss_mpp_motiond.log"
+#define DEFAULT_CLASSES "person,bicycle,car,motorcycle,bus,truck,cat,dog"
 #define LOG_ROTATE_BYTES (4U * 1024U * 1024U)
 #define MAX_SEGMENTS 1024
 #define MAX_GROUPS 64
@@ -149,8 +151,17 @@ struct detector {
 	uint64_t diff_checks;
 	uint64_t diff_rga_checks;
 	uint64_t npu_inferences;
+	uint64_t hits_count;
 	uint64_t last_diff_ms;
 	uint64_t last_npu_ms;
+	unsigned int last_width;
+	unsigned int last_height;
+	double last_pre_ms;
+	double last_infer_ms;
+	bool last_used_rga;
+	bool last_zero_copy;
+	time_t last_hit_time;
+	char last_hit_desc[EVENT_DESC_LEN];
 	unsigned int diff_interval_ms;
 	unsigned int npu_interval_ms;
 	unsigned int warmup_remaining;
@@ -174,6 +185,8 @@ struct mpp_decoder {
 };
 
 struct options {
+	const char *config_path;
+	const char *status_file;
 	const char *map_path;
 	const char *state_file;
 	const char *camera_name;
@@ -181,6 +194,7 @@ struct options {
 	const char *model_path;
 	const char *rknn_lib;
 	const char *classes_spec;
+	char classes_buf[256];
 	const char *detection_db;
 	const char *system_db;
 	const char *pidfile;
@@ -199,6 +213,7 @@ struct options {
 	unsigned int npu_interval_ms;
 	float conf_threshold;
 	float nms_threshold;
+	bool enabled;
 	bool conf_explicit;
 	bool ratio_explicit;
 	bool auto_mode;
@@ -232,11 +247,18 @@ struct auto_worker {
 };
 
 static volatile sig_atomic_t stop_requested;
+static volatile sig_atomic_t reload_requested;
 
 static void handle_signal(int signo)
 {
 	(void)signo;
 	stop_requested = 1;
+}
+
+static void handle_reload_signal(int signo)
+{
+	(void)signo;
+	reload_requested = 1;
 }
 
 static uint64_t monotonic_ms_u64(void)
@@ -269,6 +291,8 @@ static void usage(const char *prog)
 		"options:\n"
 		"  --auto                 zero-config mode: auto-manage all cameras enabled with 'By Surveillance Station'\n"
 		"  --daemon               fork to background and log to --log-file (for systemd drop-in hook)\n"
+		"  --config FILE          key=value config file (auto-reloaded on mtime change or SIGHUP)\n"
+		"  --status-file FILE     periodically write runtime JSON status for web UI\n"
 		"  --pidfile FILE         PID file for --daemon, default %s\n"
 		"  --log-file FILE        log file for --daemon, default %s\n"
 		"  --system-db FILE       Surveillance Station system.db override\n"
@@ -356,6 +380,7 @@ static const char *resolve_default_model(char *buf, size_t len)
 	struct stat st;
 	ssize_t n;
 	const char *fallbacks[] = {
+		"/var/packages/RKNPUMotion/target/models/yolov5s-640-640.rknn",
 		"/usr/local/ss_mpp_motiond/models/yolov5s-640-640.rknn",
 		"/usr/local/share/ss_mpp_motiond/yolov5s-640-640.rknn",
 	};
@@ -369,6 +394,10 @@ static const char *resolve_default_model(char *buf, size_t len)
 		slash = strrchr(exe_path, '/');
 		if (slash) {
 			*slash = '\0';
+			if (snprintf(buf, len, "%s/../models/yolov5s-640-640.rknn",
+				     exe_path) < (int)len &&
+			    stat(buf, &st) == 0)
+				return buf;
 			if (snprintf(buf, len, "%s/models/yolov5s-640-640.rknn",
 				     exe_path) < (int)len &&
 			    stat(buf, &st) == 0)
@@ -1420,6 +1449,8 @@ static int detector_frame(struct detector *det, MppFrame frame,
 		return -EINVAL;
 
 	det->frames++;
+	det->last_width = width;
+	det->last_height = height;
 
 	/* If native cfg is loaded and user disabled By Surveillance Station, idle quietly */
 	if (det->use_native_cfg && det->native_cfg.det_src != SS_DET_SRC_SURVEILLANCE)
@@ -1544,6 +1575,10 @@ static int detector_frame(struct detector *det, MppFrame frame,
 				fprintf(stderr, "rknn: detect failed (%d)\n", rret);
 			} else {
 				det->npu_inferences++;
+				det->last_pre_ms = timing.pre_ms;
+				det->last_infer_ms = timing.npu_ms;
+				det->last_used_rga = timing.used_rga;
+				det->last_zero_copy = timing.zero_copy;
 				for (h = 0; h < nr_hits; h++) {
 					if (!det->use_native_cfg ||
 					    ss_native_region_hit_box(&det->native_cfg,
@@ -1554,9 +1589,14 @@ static int detector_frame(struct detector *det, MppFrame frame,
 				}
 				if (nr_filt > 0) {
 					*motion = true;
+					det->hits_count++;
+					det->last_hit_time = now_sec;
 					rknn_detector_format_summary(filtered, nr_filt,
 								     det->last_desc,
 								     sizeof(det->last_desc));
+					snprintf(det->last_hit_desc,
+						 sizeof(det->last_hit_desc),
+						 "%s", det->last_desc);
 					if (det->capture_thumb)
 						detector_capture_thumb(det, src_fd, ptr,
 								       width, height,
@@ -1587,8 +1627,12 @@ static int detector_frame(struct detector *det, MppFrame frame,
 	} else {
 		if (diff_hit && !in_cooldown) {
 			*motion = true;
+			det->hits_count++;
+			det->last_hit_time = now_sec;
 			snprintf(det->last_desc, sizeof(det->last_desc),
 				 "diff: ratio=%u/%u", ratio, det->ratio_permille);
+			snprintf(det->last_hit_desc, sizeof(det->last_hit_desc),
+				 "%s", det->last_desc);
 			if (det->capture_thumb) {
 				if (!ptr)
 					ptr = mpp_buffer_get_ptr(buf);
@@ -2056,6 +2100,70 @@ static int resolve_camera(const struct options *opt, char *camera_dir,
 	return 0;
 }
 
+static void worker_stat_path(int cam_id, char *buf, size_t len)
+{
+	snprintf(buf, len, "/var/tmp/ss_mpp_motiond.cam%d.stat", cam_id);
+}
+
+static void worker_write_stat(int cam_id, const struct mpp_decoder *dec,
+			      const struct detector *det,
+			      const struct options *opt)
+{
+	char path[128], tmp[144];
+	FILE *fp;
+	float eff_conf;
+
+	if (cam_id < 0)
+		return;
+
+	worker_stat_path(cam_id, path, sizeof(path));
+	snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+	fp = fopen(tmp, "w");
+	if (!fp)
+		return;
+
+	eff_conf = (!opt->conf_explicit && det->use_native_cfg) ?
+		   ss_native_conf_from_sensitivity(det->native_cfg.sensitivity) :
+		   opt->conf_threshold;
+
+	fprintf(fp,
+		"pid=%d\n"
+		"updated=%ld\n"
+		"codec=%s\n"
+		"width=%u\n"
+		"height=%u\n"
+		"rga_diff=%d\n"
+		"rga_pre=%d\n"
+		"zero_copy=%d\n"
+		"frames=%" PRIu64 "\n"
+		"diff_checks=%" PRIu64 "\n"
+		"diff_rga=%" PRIu64 "\n"
+		"npu_inferences=%" PRIu64 "\n"
+		"hits=%" PRIu64 "\n"
+		"last_pre_ms=%.2f\n"
+		"last_infer_ms=%.2f\n"
+		"last_hit_time=%ld\n"
+		"conf=%.2f\n"
+		"ratio=%u\n"
+		"last_hit_desc=%s\n",
+		(int)getpid(), (long)time(NULL),
+		dec->ctx ? codec_name(dec->codec) : "wait",
+		det->last_width, det->last_height,
+		det->diff_rga_checks > 0 || (det->rga && det->diff_dmabuf.fd >= 0) ? 1 : 0,
+		det->last_used_rga || (det->rknn && rknn_detector_rga_ctx(det->rknn) != NULL) ? 1 : 0,
+		det->last_zero_copy || (det->rknn && rknn_detector_is_zero_copy(det->rknn)) ? 1 : 0,
+		det->frames, det->diff_checks, det->diff_rga_checks,
+		det->npu_inferences, det->hits_count,
+		det->last_pre_ms, det->last_infer_ms,
+		(long)det->last_hit_time,
+		eff_conf, det->ratio_permille,
+		det->last_hit_desc);
+	fclose(fp);
+	chmod(tmp, 0644);
+	if (rename(tmp, path) < 0)
+		unlink(tmp);
+}
+
 static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			     int camera_id, int stream_group,
 			     const char *state_path)
@@ -2079,6 +2187,8 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 	time_t next_write = 0;
 	time_t last_cfg_reload = 0;
 	time_t last_shm_verify = 0;
+	time_t last_stat_write = 0;
+	char stat_file[128] = "";
 	bool have_timestamp = false;
 	bool have_serial = false;
 	bool baseline_set = false;
@@ -2391,6 +2501,10 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 		}
 		if (ret)
 			break;
+		if (camera_id >= 0 && loop_now - last_stat_write >= 3) {
+			last_stat_write = loop_now;
+			worker_write_stat(camera_id, &dec, &det, opt);
+		}
 		ret = flush_pending(pending, camera_dir, camera_id, state_path,
 				    opt, time(NULL));
 		if (ret) {
@@ -2431,6 +2545,10 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 	       det.npu_inferences);
 
 out_cleanup:
+	if (camera_id >= 0) {
+		worker_stat_path(camera_id, stat_file, sizeof(stat_file));
+		unlink(stat_file);
+	}
 	free(payload_buf);
 	shm_stream_detach(&smap);
 	free_pending_all(pending);
@@ -2439,24 +2557,379 @@ out_cleanup:
 	return ret;
 }
 
-static int run_auto_supervisor(const struct options *opt)
+struct worker_stat {
+	int pid;
+	long updated;
+	char codec[16];
+	unsigned int width;
+	unsigned int height;
+	int rga_diff;
+	int rga_pre;
+	int zero_copy;
+	uint64_t frames;
+	uint64_t diff_checks;
+	uint64_t diff_rga;
+	uint64_t npu_inferences;
+	uint64_t hits;
+	double last_pre_ms;
+	double last_infer_ms;
+	long last_hit_time;
+	double conf;
+	unsigned int ratio;
+	char last_hit_desc[EVENT_DESC_LEN];
+};
+
+static bool parse_bool_val(const char *s, bool *out)
+{
+	if (!strcmp(s, "1") || !strcasecmp(s, "true") ||
+	    !strcasecmp(s, "yes") || !strcasecmp(s, "on")) {
+		*out = true;
+		return true;
+	}
+	if (!strcmp(s, "0") || !strcasecmp(s, "false") ||
+	    !strcasecmp(s, "no") || !strcasecmp(s, "off")) {
+		*out = false;
+		return true;
+	}
+	return false;
+}
+
+static int load_config_file(const char *path, struct options *opt)
+{
+	FILE *fp;
+	char line[512];
+
+	if (!path || !*path)
+		return 0;
+
+	fp = fopen(path, "r");
+	if (!fp)
+		return errno == ENOENT ? 0 : -errno;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = line, *eq, *k, *v, *end;
+		unsigned int uval;
+		float fval;
+		bool bval;
+
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (!*p || *p == '#' || *p == ';')
+			continue;
+		eq = strchr(p, '=');
+		if (!eq)
+			continue;
+		*eq = '\0';
+		k = p;
+		end = eq - 1;
+		while (end >= k && isspace((unsigned char)*end))
+			*end-- = '\0';
+		v = eq + 1;
+		while (*v && isspace((unsigned char)*v))
+			v++;
+		end = v + strlen(v) - 1;
+		while (end >= v && isspace((unsigned char)*end))
+			*end-- = '\0';
+		if (!*k)
+			continue;
+
+		if (!strcmp(k, "enabled") && parse_bool_val(v, &bval)) {
+			opt->enabled = bval;
+		} else if (!strcmp(k, "detector")) {
+			if (!strcmp(v, "auto"))
+				opt->detector_mode = DET_AUTO;
+			else if (!strcmp(v, "rknn") || !strcmp(v, "npu"))
+				opt->detector_mode = DET_RKNN;
+			else if (!strcmp(v, "diff"))
+				opt->detector_mode = DET_DIFF;
+		} else if (!strcmp(k, "classes")) {
+			if (*v) {
+				snprintf(opt->classes_buf, sizeof(opt->classes_buf), "%s", v);
+				opt->classes_spec = opt->classes_buf;
+			} else {
+				opt->classes_buf[0] = '\0';
+				opt->classes_spec = NULL;
+			}
+		} else if (!strcmp(k, "use_native_cfg") && parse_bool_val(v, &bval)) {
+			opt->use_native_cfg = bval;
+		} else if (!strcmp(k, "prefilter") && parse_bool_val(v, &bval)) {
+			opt->no_prefilter = !bval;
+		} else if (!strcmp(k, "rga") && parse_bool_val(v, &bval)) {
+			opt->no_rga = !bval;
+		} else if (!strcmp(k, "diff_interval_ms") && !parse_uint(v, &uval)) {
+			if (uval <= 10000)
+				opt->diff_interval_ms = uval;
+		} else if (!strcmp(k, "npu_interval_ms") && !parse_uint(v, &uval)) {
+			if (uval <= 60000)
+				opt->npu_interval_ms = uval;
+		} else if (!strcmp(k, "threshold") && !parse_uint(v, &uval)) {
+			if (uval >= 1 && uval <= 255)
+				opt->threshold = uval;
+		} else if (!strcmp(k, "ratio_permille") && !parse_uint(v, &uval)) {
+			if (uval >= 1 && uval <= 1000)
+				opt->ratio_permille = uval;
+		} else if (!strcmp(k, "ratio_explicit") && parse_bool_val(v, &bval)) {
+			opt->ratio_explicit = bval;
+		} else if (!strcmp(k, "conf_threshold") && !parse_float_arg(v, &fval)) {
+			if (fval > 0.05f && fval < 0.99f)
+				opt->conf_threshold = fval;
+		} else if (!strcmp(k, "conf_explicit") && parse_bool_val(v, &bval)) {
+			opt->conf_explicit = bval;
+		} else if (!strcmp(k, "nms_threshold") && !parse_float_arg(v, &fval)) {
+			if (fval > 0.05f && fval < 0.99f)
+				opt->nms_threshold = fval;
+		} else if (!strcmp(k, "event_seconds") && !parse_uint(v, &uval)) {
+			if (uval >= 1 && uval <= 300)
+				opt->event_seconds = uval;
+		} else if (!strcmp(k, "cooldown") && !parse_uint(v, &uval)) {
+			if (uval <= 3600)
+				opt->cooldown = uval;
+		} else if (!strcmp(k, "write_lag") && !parse_uint(v, &uval)) {
+			if (uval <= 600)
+				opt->write_lag = uval;
+		} else if (!strcmp(k, "reclog_only") && parse_bool_val(v, &bval)) {
+			opt->reclog_only = bval;
+		} else if (!strcmp(k, "verbose") && parse_bool_val(v, &bval)) {
+			opt->verbose = bval;
+		}
+	}
+
+	fclose(fp);
+	return 0;
+}
+
+static bool read_worker_stat(int cam_id, struct worker_stat *st)
+{
+	char path[128], line[256];
+	FILE *fp;
+
+	memset(st, 0, sizeof(*st));
+	snprintf(st->codec, sizeof(st->codec), "wait");
+	worker_stat_path(cam_id, path, sizeof(path));
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *eq = strchr(line, '=');
+		char *v;
+
+		if (!eq)
+			continue;
+		*eq = '\0';
+		v = eq + 1;
+		v[strcspn(v, "\r\n")] = '\0';
+
+		if (!strcmp(line, "pid")) st->pid = atoi(v);
+		else if (!strcmp(line, "updated")) st->updated = atol(v);
+		else if (!strcmp(line, "codec")) snprintf(st->codec, sizeof(st->codec), "%s", v);
+		else if (!strcmp(line, "width")) st->width = (unsigned int)strtoul(v, NULL, 10);
+		else if (!strcmp(line, "height")) st->height = (unsigned int)strtoul(v, NULL, 10);
+		else if (!strcmp(line, "rga_diff")) st->rga_diff = atoi(v);
+		else if (!strcmp(line, "rga_pre")) st->rga_pre = atoi(v);
+		else if (!strcmp(line, "zero_copy")) st->zero_copy = atoi(v);
+		else if (!strcmp(line, "frames")) st->frames = strtoull(v, NULL, 10);
+		else if (!strcmp(line, "diff_checks")) st->diff_checks = strtoull(v, NULL, 10);
+		else if (!strcmp(line, "diff_rga")) st->diff_rga = strtoull(v, NULL, 10);
+		else if (!strcmp(line, "npu_inferences")) st->npu_inferences = strtoull(v, NULL, 10);
+		else if (!strcmp(line, "hits")) st->hits = strtoull(v, NULL, 10);
+		else if (!strcmp(line, "last_pre_ms")) st->last_pre_ms = atof(v);
+		else if (!strcmp(line, "last_infer_ms")) st->last_infer_ms = atof(v);
+		else if (!strcmp(line, "last_hit_time")) st->last_hit_time = atol(v);
+		else if (!strcmp(line, "conf")) st->conf = atof(v);
+		else if (!strcmp(line, "ratio")) st->ratio = (unsigned int)strtoul(v, NULL, 10);
+		else if (!strcmp(line, "last_hit_desc")) snprintf(st->last_hit_desc, sizeof(st->last_hit_desc), "%s", v);
+	}
+	fclose(fp);
+	return true;
+}
+
+static void json_write_escaped(FILE *fp, const char *s)
+{
+	fputc('"', fp);
+	if (s) {
+		for (; *s; s++) {
+			unsigned char c = (unsigned char)*s;
+			if (c == '"' || c == '\\') {
+				fputc('\\', fp);
+				fputc(c, fp);
+			} else if (c == '\n') {
+				fputs("\\n", fp);
+			} else if (c == '\r') {
+				fputs("\\r", fp);
+			} else if (c == '\t') {
+				fputs("\\t", fp);
+			} else if (c < 0x20) {
+				fprintf(fp, "\\u%04x", c);
+			} else {
+				fputc(c, fp);
+			}
+		}
+	}
+	fputc('"', fp);
+}
+
+static void write_supervisor_status_json(const struct options *opt,
+					 time_t started_at,
+					 const struct auto_worker *workers,
+					 const struct stream_group *groups,
+					 int nr_groups,
+					 const struct ss_native_cam_cfg *ncfgs,
+					 unsigned int nr_ncfgs)
+{
+	char tmp[PATH_MAX];
+	FILE *fp;
+	unsigned int active = 0, i;
+	int g;
+
+	if (!opt->status_file || !opt->status_file[0])
+		return;
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d",
+		     opt->status_file, (int)getpid()) >= (int)sizeof(tmp))
+		return;
+
+	for (i = 0; i < MAX_CAMERAS; i++) {
+		if (workers[i].pid > 0)
+			active++;
+	}
+
+	fp = fopen(tmp, "w");
+	if (!fp)
+		return;
+
+	fprintf(fp, "{\n");
+	fprintf(fp, "  \"version\": "); json_write_escaped(fp, SS_MPP_MOTIOND_VERSION); fprintf(fp, ",\n");
+	fprintf(fp, "  \"pid\": %d,\n", (int)getpid());
+	fprintf(fp, "  \"started_at\": %ld,\n", (long)started_at);
+	fprintf(fp, "  \"updated_at\": %ld,\n", (long)time(NULL));
+	fprintf(fp, "  \"enabled\": %s,\n", opt->enabled ? "true" : "false");
+	fprintf(fp, "  \"detector\": ");
+	json_write_escaped(fp, opt->detector_mode == DET_DIFF ? "diff" :
+			   (opt->detector_mode == DET_RKNN ? "rknn" : "auto"));
+	fprintf(fp, ",\n");
+	fprintf(fp, "  \"rga_enabled\": %s,\n", opt->no_rga ? "false" : "true");
+	fprintf(fp, "  \"prefilter\": %s,\n", opt->no_prefilter ? "false" : "true");
+	fprintf(fp, "  \"use_native_cfg\": %s,\n", opt->use_native_cfg ? "true" : "false");
+	fprintf(fp, "  \"diff_interval_ms\": %u,\n", opt->diff_interval_ms);
+	fprintf(fp, "  \"npu_interval_ms\": %u,\n", opt->npu_interval_ms);
+	fprintf(fp, "  \"cooldown\": %u,\n", opt->cooldown);
+	fprintf(fp, "  \"event_seconds\": %u,\n", opt->event_seconds);
+	fprintf(fp, "  \"classes\": ");
+	json_write_escaped(fp, opt->classes_spec ? opt->classes_spec : DEFAULT_CLASSES);
+	fprintf(fp, ",\n");
+	fprintf(fp, "  \"model\": ");
+	json_write_escaped(fp, opt->model_path ? opt->model_path : "");
+	fprintf(fp, ",\n");
+	fprintf(fp, "  \"active_workers\": %u,\n", active);
+	fprintf(fp, "  \"cameras\": [\n");
+
+	for (i = 0; i < nr_ncfgs; i++) {
+		int widx = -1;
+		bool has_shm = false;
+		struct worker_stat wst;
+		bool has_stat = false;
+
+		for (g = 0; g < nr_groups; g++) {
+			if (groups[g].cam_id == ncfgs[i].cam_id) {
+				has_shm = true;
+				break;
+			}
+		}
+		for (g = 0; g < MAX_CAMERAS; g++) {
+			if (workers[g].pid > 0 && workers[g].cam_id == ncfgs[i].cam_id) {
+				widx = g;
+				break;
+			}
+		}
+		if (widx >= 0)
+			has_stat = read_worker_stat(ncfgs[i].cam_id, &wst);
+
+		fprintf(fp, "    {\n");
+		fprintf(fp, "      \"cam_id\": %d,\n", ncfgs[i].cam_id);
+		fprintf(fp, "      \"name\": "); json_write_escaped(fp, ncfgs[i].name); fprintf(fp, ",\n");
+		fprintf(fp, "      \"cam_enabled\": %s,\n", ncfgs[i].enabled ? "true" : "false");
+		fprintf(fp, "      \"det_src\": %d,\n", ncfgs[i].det_src);
+		fprintf(fp, "      \"sensitivity\": %d,\n", ncfgs[i].sensitivity);
+		fprintf(fp, "      \"threshold\": %d,\n", ncfgs[i].threshold);
+		fprintf(fp, "      \"has_region\": %s,\n", ncfgs[i].has_region ? "true" : "false");
+		fprintf(fp, "      \"has_shm\": %s,\n", has_shm ? "true" : "false");
+		fprintf(fp, "      \"worker_running\": %s,\n", widx >= 0 ? "true" : "false");
+		fprintf(fp, "      \"worker_pid\": %d,\n", widx >= 0 ? (int)workers[widx].pid : 0);
+		fprintf(fp, "      \"codec\": "); json_write_escaped(fp, has_stat ? wst.codec : ""); fprintf(fp, ",\n");
+		fprintf(fp, "      \"width\": %u,\n", has_stat ? wst.width : 0);
+		fprintf(fp, "      \"height\": %u,\n", has_stat ? wst.height : 0);
+		fprintf(fp, "      \"rga_active\": %s,\n", (has_stat && (wst.rga_diff || wst.rga_pre)) ? "true" : "false");
+		fprintf(fp, "      \"zero_copy\": %s,\n", (has_stat && wst.zero_copy) ? "true" : "false");
+		fprintf(fp, "      \"decoded_frames\": %" PRIu64 ",\n", has_stat ? wst.frames : (uint64_t)0);
+		fprintf(fp, "      \"diff_checks\": %" PRIu64 ",\n", has_stat ? wst.diff_checks : (uint64_t)0);
+		fprintf(fp, "      \"diff_rga\": %" PRIu64 ",\n", has_stat ? wst.diff_rga : (uint64_t)0);
+		fprintf(fp, "      \"npu_inferences\": %" PRIu64 ",\n", has_stat ? wst.npu_inferences : (uint64_t)0);
+		fprintf(fp, "      \"hits\": %" PRIu64 ",\n", has_stat ? wst.hits : (uint64_t)0);
+		fprintf(fp, "      \"last_pre_ms\": %.2f,\n", has_stat ? wst.last_pre_ms : 0.0);
+		fprintf(fp, "      \"last_infer_ms\": %.2f,\n", has_stat ? wst.last_infer_ms : 0.0);
+		fprintf(fp, "      \"last_hit_time\": %ld,\n", has_stat ? wst.last_hit_time : 0L);
+		fprintf(fp, "      \"eff_conf\": %.2f,\n", has_stat ? wst.conf :
+			(double)ss_native_conf_from_sensitivity(ncfgs[i].sensitivity));
+		fprintf(fp, "      \"eff_ratio\": %u,\n", has_stat ? wst.ratio :
+			ss_native_ratio_from_threshold(ncfgs[i].threshold));
+		fprintf(fp, "      \"last_hit_desc\": "); json_write_escaped(fp, has_stat ? wst.last_hit_desc : ""); fprintf(fp, "\n");
+		fprintf(fp, "    }%s\n", (i + 1 < nr_ncfgs) ? "," : "");
+	}
+
+	fprintf(fp, "  ]\n}\n");
+	fclose(fp);
+	chmod(tmp, 0644);
+	if (rename(tmp, opt->status_file) < 0)
+		unlink(tmp);
+}
+
+static bool config_mtime_changed(const char *path, time_t *last_mtime,
+				 long *last_nsec)
+{
+	struct stat st;
+
+	if (!path || !*path)
+		return false;
+	if (stat(path, &st) != 0)
+		return false;
+	if (st.st_mtim.tv_sec != *last_mtime || st.st_mtim.tv_nsec != *last_nsec) {
+		*last_mtime = st.st_mtim.tv_sec;
+		*last_nsec = st.st_mtim.tv_nsec;
+		return true;
+	}
+	return false;
+}
+
+static int run_auto_supervisor(const struct options *base_opt)
 {
 	struct auto_worker workers[MAX_CAMERAS];
+	struct options cur_opt = *base_opt;
 	unsigned long long end = 0;
+	time_t started_at = time(NULL);
+	time_t cfg_mtime = 0;
+	long cfg_nsec = 0;
 	int i;
+
+	if (cur_opt.classes_buf[0])
+		cur_opt.classes_spec = cur_opt.classes_buf;
 
 	memset(workers, 0, sizeof(workers));
 	for (i = 0; i < MAX_CAMERAS; i++)
 		workers[i].cam_id = -1;
 
-	if (opt->seconds)
-		end = (unsigned long long)time(NULL) + opt->seconds;
+	if (cur_opt.config_path)
+		config_mtime_changed(cur_opt.config_path, &cfg_mtime, &cfg_nsec);
 
-	printf("supervisor: started v%s (auto native mode, model=%s, rga=%s, diff_ms=%u, npu_ms=%u)\n",
+	if (cur_opt.seconds)
+		end = (unsigned long long)time(NULL) + cur_opt.seconds;
+
+	printf("supervisor: started v%s (auto native mode, enabled=%u, model=%s, rga=%s, diff_ms=%u, npu_ms=%u, config=%s)\n",
 	       SS_MPP_MOTIOND_VERSION,
-	       opt->model_path ? opt->model_path : "diff-only",
-	       opt->no_rga ? "off" : "auto",
-	       opt->diff_interval_ms, opt->npu_interval_ms);
+	       cur_opt.enabled ? 1 : 0,
+	       cur_opt.model_path ? cur_opt.model_path : "diff-only",
+	       cur_opt.no_rga ? "off" : "auto",
+	       cur_opt.diff_interval_ms, cur_opt.npu_interval_ms,
+	       cur_opt.config_path ? cur_opt.config_path : "none");
 
 	while (!stop_requested &&
 	       (!end || (unsigned long long)time(NULL) < end)) {
@@ -2482,14 +2955,51 @@ static int run_auto_supervisor(const struct options *opt)
 			}
 		}
 
+		/* Hot-reload config on SIGHUP or config file mtime change */
+		if (reload_requested ||
+		    (cur_opt.config_path &&
+		     config_mtime_changed(cur_opt.config_path, &cfg_mtime, &cfg_nsec))) {
+			reload_requested = 0;
+			if (cur_opt.config_path) {
+				struct options next_opt = *base_opt;
+
+				load_config_file(cur_opt.config_path, &next_opt);
+				cur_opt = next_opt;
+				if (cur_opt.classes_buf[0])
+					cur_opt.classes_spec = cur_opt.classes_buf;
+				printf("supervisor: reloaded config %s (enabled=%u detector=%s rga=%s diff_ms=%u npu_ms=%u cooldown=%u classes=%s)\n",
+				       cur_opt.config_path,
+				       cur_opt.enabled ? 1 : 0,
+				       cur_opt.detector_mode == DET_DIFF ? "diff" :
+				       (cur_opt.detector_mode == DET_RKNN ? "rknn" : "auto"),
+				       cur_opt.no_rga ? "off" : "auto",
+				       cur_opt.diff_interval_ms,
+				       cur_opt.npu_interval_ms,
+				       cur_opt.cooldown,
+				       cur_opt.classes_spec ? cur_opt.classes_spec : DEFAULT_CLASSES);
+				/* Gracefully restart active workers to pick up new settings */
+				for (i = 0; i < MAX_CAMERAS; i++) {
+					if (workers[i].pid > 0)
+						kill(workers[i].pid, SIGTERM);
+				}
+				for (i = 0; i < MAX_CAMERAS; i++) {
+					if (workers[i].pid > 0) {
+						waitpid(workers[i].pid, NULL, 0);
+						workers[i].pid = 0;
+						workers[i].cam_id = -1;
+					}
+				}
+			}
+		}
+
 		n = read_segments(segs, MAX_SEGMENTS);
 		if (n > 0)
 			nr_groups = find_groups_ex(segs, n, groups, MAX_GROUPS, true);
 		ss_camera_discover(cams, MAX_CAMERAS, &nr_cams);
-		ss_native_load_all(opt->system_db, ncfgs, MAX_CAMERAS, &nr_ncfgs);
+		ss_native_load_all(cur_opt.system_db, ncfgs, MAX_CAMERAS, &nr_ncfgs);
 
 		memset(want_cam, 0, sizeof(want_cam));
-		for (i = 0; i < (int)nr_ncfgs; i++) {
+		for (i = 0; cur_opt.enabled && i < (int)nr_ncfgs; i++) {
 			int g, cidx = -1, widx = -1, free_idx = -1;
 			bool has_shm = false;
 
@@ -2527,8 +3037,11 @@ static int run_auto_supervisor(const struct options *opt)
 
 				if (pid == 0) {
 					char st_path[PATH_MAX];
-					struct options child_opt = *opt;
+					struct options child_opt = cur_opt;
 
+					if (child_opt.classes_buf[0])
+						child_opt.classes_spec = child_opt.classes_buf;
+					signal(SIGHUP, SIG_IGN);
 					child_opt.seconds = 0;
 					snprintf(st_path, sizeof(st_path),
 						 "/var/tmp/ss_mpp_motiond.cam%d.pending",
@@ -2554,18 +3067,29 @@ static int run_auto_supervisor(const struct options *opt)
 			}
 		}
 
-		/* Stop workers whose camera was disabled / switched off By SS */
+		/* Stop workers whose camera was disabled / switched off By SS / paused */
 		for (i = 0; i < MAX_CAMERAS; i++) {
 			if (workers[i].pid > 0 && !want_cam[i]) {
-				printf("supervisor: stopping worker pid=%d cam_id=%d (disabled or stream gone)\n",
-				       (int)workers[i].pid, workers[i].cam_id);
+				printf("supervisor: stopping worker pid=%d cam_id=%d (%s)\n",
+				       (int)workers[i].pid, workers[i].cam_id,
+				       cur_opt.enabled ? "disabled or stream gone" : "paused by config");
 				kill(workers[i].pid, SIGTERM);
 			}
 		}
 
-		for (i = 0; i < 25 && !stop_requested; i++) {
+		write_supervisor_status_json(&cur_opt, started_at, workers,
+					     groups, nr_groups, ncfgs, nr_ncfgs);
+
+		for (i = 0; i < 20 && !stop_requested && !reload_requested; i++) {
 			if (end && (unsigned long long)time(NULL) >= end)
 				break;
+			if (cur_opt.config_path && (i % 5) == 4) {
+				struct stat st;
+				if (stat(cur_opt.config_path, &st) == 0 &&
+				    (st.st_mtim.tv_sec != cfg_mtime ||
+				     st.st_mtim.tv_nsec != cfg_nsec))
+					break;
+			}
 			usleep(200000);
 		}
 	}
@@ -2579,6 +3103,8 @@ static int run_auto_supervisor(const struct options *opt)
 		if (workers[i].pid > 0)
 			waitpid(workers[i].pid, NULL, 0);
 	}
+	if (cur_opt.status_file && cur_opt.status_file[0])
+		unlink(cur_opt.status_file);
 	return 0;
 }
 
@@ -2727,6 +3253,7 @@ static int daemonize_process(const char *pidfile, const char *logfile)
 		if (pf) {
 			fprintf(pf, "%d\n", (int)getpid());
 			fclose(pf);
+			chmod(pidfile, 0644);
 		}
 	}
 
@@ -2747,6 +3274,7 @@ static int parse_args(int argc, char **argv, struct options *opt)
 	opt->camera_id = -1;
 	opt->codec = CODEC_AUTO;
 	opt->detector_mode = DET_AUTO;
+	opt->enabled = true;
 	opt->event_seconds = 10;
 	opt->cooldown = 30;
 	opt->write_lag = 40;
@@ -2761,6 +3289,15 @@ static int parse_args(int argc, char **argv, struct options *opt)
 	opt->logfile = DEFAULT_LOGFILE;
 	opt->bootstrap_cache = false;
 
+	/* First pass: locate --config so explicit CLI flags override file defaults */
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+			opt->config_path = argv[++i];
+		}
+	}
+	if (opt->config_path)
+		load_config_file(opt->config_path, opt);
+
 	for (i = 1; i < argc; i++) {
 		unsigned long long v;
 
@@ -2768,6 +3305,10 @@ static int parse_args(int argc, char **argv, struct options *opt)
 			opt->auto_mode = true;
 		} else if (!strcmp(argv[i], "--daemon")) {
 			opt->daemonize = true;
+		} else if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+			opt->config_path = argv[++i];
+		} else if (!strcmp(argv[i], "--status-file") && i + 1 < argc) {
+			opt->status_file = argv[++i];
 		} else if (!strcmp(argv[i], "--pidfile") && i + 1 < argc) {
 			opt->pidfile = argv[++i];
 		} else if (!strcmp(argv[i], "--log-file") && i + 1 < argc) {
@@ -2936,6 +3477,7 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, handle_signal);
 	signal(SIGTERM, handle_signal);
+	signal(SIGHUP, handle_reload_signal);
 
 	if (opt.auto_mode) {
 		ret = run_auto_supervisor(&opt);

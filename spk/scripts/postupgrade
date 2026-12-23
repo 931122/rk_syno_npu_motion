@@ -1,0 +1,10 @@
+#!/bin/sh
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "${SCRIPT_DIR}/common"
+
+if [ -n "${SYNOPKG_TEMP_UPGRADE_FOLDER:-}" ] && [ -f "${SYNOPKG_TEMP_UPGRADE_FOLDER}/config.conf.bak" ]; then
+	mkdir -p "$PKG_VAR" 2>/dev/null || true
+	cp -f "${SYNOPKG_TEMP_UPGRADE_FOLDER}/config.conf.bak" "${PKG_VAR}/config.conf" 2>/dev/null || true
+fi
+init_config
+exit 0

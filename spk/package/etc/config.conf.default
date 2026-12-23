@@ -1,0 +1,20 @@
+# RKNPUMotion default configuration
+enabled=1
+detector=auto
+classes=person,bicycle,car,motorcycle,bus,truck,cat,dog
+use_native_cfg=1
+prefilter=1
+rga=1
+diff_interval_ms=200
+npu_interval_ms=500
+threshold=16
+ratio_permille=3
+ratio_explicit=0
+conf_threshold=0.45
+conf_explicit=0
+nms_threshold=0.45
+event_seconds=10
+cooldown=30
+write_lag=40
+reclog_only=0
+verbose=0

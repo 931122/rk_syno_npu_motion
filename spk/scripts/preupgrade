@@ -1,0 +1,8 @@
+#!/bin/sh
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "${SCRIPT_DIR}/common"
+
+if [ -f "${PKG_VAR}/config.conf" ] && [ -n "${SYNOPKG_TEMP_UPGRADE_FOLDER:-}" ]; then
+	cp -f "${PKG_VAR}/config.conf" "${SYNOPKG_TEMP_UPGRADE_FOLDER}/config.conf.bak" 2>/dev/null || true
+fi
+exit 0

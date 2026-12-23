@@ -1,0 +1,19 @@
+#!/bin/sh
+PKG_NAME="RKNPUMotion"
+PKG_TARGET="${SYNOPKG_PKGDEST:-/var/packages/${PKG_NAME}/target}"
+PKG_VAR="${SYNOPKG_PKGVAR:-/var/packages/${PKG_NAME}/var}"
+CTL_BIN="/usr/local/libexec/rk-npu-motion-ctl"
+PENDING_MARK="${PKG_VAR}/.pending_auth"
+
+ctl_authorized() {
+	[ -x "$CTL_BIN" ] && sudo -n "$CTL_BIN" check >/dev/null 2>&1
+}
+
+init_config() {
+	mkdir -p "$PKG_VAR" 2>/dev/null || true
+	if [ ! -f "${PKG_VAR}/config.conf" ] && [ -f "${PKG_TARGET}/etc/config.conf.default" ]; then
+		cp "${PKG_TARGET}/etc/config.conf.default" "${PKG_VAR}/config.conf"
+	fi
+	chmod 0777 "$PKG_VAR" 2>/dev/null || true
+	[ -f "${PKG_VAR}/config.conf" ] && chmod 0666 "${PKG_VAR}/config.conf" 2>/dev/null || true
+}

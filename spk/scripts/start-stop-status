@@ -1,0 +1,43 @@
+#!/bin/sh
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "${SCRIPT_DIR}/common"
+
+case "${1:-}" in
+start)
+	init_config
+	if ctl_authorized; then
+		rm -f "$PENDING_MARK"
+		sudo -n "$CTL_BIN" start
+		exit $?
+	else
+		# Stay active in UI-only mode so admin can open the DSM app and run the 1-line setup
+		touch "$PENDING_MARK" 2>/dev/null || true
+		exit 0
+	fi
+	;;
+stop)
+	rm -f "$PENDING_MARK"
+	if ctl_authorized; then
+		sudo -n "$CTL_BIN" stop
+	fi
+	exit 0
+	;;
+status)
+	if ctl_authorized; then
+		sudo -n "$CTL_BIN" status
+		exit $?
+	fi
+	if [ -f "$PENDING_MARK" ]; then
+		exit 0
+	fi
+	exit 3
+	;;
+log)
+	echo "/var/log/surveillance/ss_mpp_motiond.log"
+	exit 0
+	;;
+*)
+	echo "usage: $0 {start|stop|status|log}" >&2
+	exit 2
+	;;
+esac
