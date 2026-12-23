@@ -30,6 +30,9 @@ mkdir -p "${STAGE_DIR}/target/bin" "${STAGE_DIR}/target/lib" "${STAGE_DIR}/targe
 
 # Assemble package.tgz contents
 cp -a "${SPK_SRC}/package/." "${STAGE_DIR}/target/"
+sed -i "s/__SPK_VERSION__/${VERSION}/g" \
+	"${STAGE_DIR}/target/ui/index.html" \
+	"${STAGE_DIR}/target/ui/dsm_app.js"
 install -m 0755 "${REPO_DIR}/ss_mpp_motiond" "${STAGE_DIR}/target/bin/ss_mpp_motiond"
 "${CROSS_COMPILE}strip" "${STAGE_DIR}/target/bin/ss_mpp_motiond" 2>/dev/null || true
 chmod 0755 "${STAGE_DIR}/target/bin/rk-npu-motion-ctl" "${STAGE_DIR}/target/bin/rk-npu-motion-setup.sh" "${STAGE_DIR}/target/ui/api.cgi"

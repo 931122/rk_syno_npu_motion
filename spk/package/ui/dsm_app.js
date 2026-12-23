@@ -9,6 +9,7 @@ SYNO.SDS.RKNPUMotion.MainWindow = Ext.extend(SYNO.SDS.AppWindow, {
     var me = this;
     var iframeId = Ext.id(null, "rk-npu-motion-iframe-");
 
+    var iframeUrl = "webman/3rdparty/RKNPUMotion/index.html?v=__SPK_VERSION__&_=" + Date.now();
     var winCfg = Ext.apply({
       title: "RK NPU 监控检测",
       icon: "webman/3rdparty/RKNPUMotion/images/icon_16.png",
@@ -30,7 +31,7 @@ SYNO.SDS.RKNPUMotion.MainWindow = Ext.extend(SYNO.SDS.AppWindow, {
           autoEl: {
             tag: "iframe",
             id: iframeId,
-            src: "webman/3rdparty/RKNPUMotion/index.html",
+            src: iframeUrl,
             frameborder: "0",
             allow: "clipboard-write",
             style: "width:100%;height:100%;border:0;display:block;background:#f4f6f9;"

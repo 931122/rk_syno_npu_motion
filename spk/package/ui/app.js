@@ -84,10 +84,14 @@
   async function apiRequest(method, action, { params = '', body = null, retried = false } = {}) {
     const token = await getSynoToken(retried);
     const headers = {};
-    if (token) headers['X-SYNO-TOKEN'] = token;
+    let tokQuery = '';
+    if (token) {
+      headers['X-SYNO-TOKEN'] = token;
+      tokQuery = `&SynoToken=${encodeURIComponent(token)}`;
+    }
     if (body !== null) headers['Content-Type'] = 'application/json';
 
-    const url = `${API_URL}?action=${encodeURIComponent(action)}${params}`;
+    const url = `${API_URL}?action=${encodeURIComponent(action)}${params}${tokQuery}`;
     const res = await fetch(url, {
       method,
       credentials: 'same-origin',
