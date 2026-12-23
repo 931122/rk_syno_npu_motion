@@ -27,6 +27,8 @@
   let logLinesCache = [];
   let activeTab = 'overview';
   let toastTimer = null;
+  let cachedSynoToken = '';
+  let logAutoTimer = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -39,30 +41,97 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
   }
 
-  async function apiGet(action, params = '') {
-    const res = await fetch(`${API_URL}?action=${encodeURIComponent(action)}${params}`, {
+  function readParentSynoToken() {
+    try {
+      if (window.parent && window.parent.SYNO && window.parent.SYNO.SDS &&
+          window.parent.SYNO.SDS.Session && window.parent.SYNO.SDS.Session.SynoToken) {
+        return window.parent.SYNO.SDS.Session.SynoToken;
+      }
+    } catch { /* cross-origin fallback */ }
+    try {
+      if (window.top && window.top.SYNO && window.top.SYNO.SDS &&
+          window.top.SYNO.SDS.Session && window.top.SYNO.SDS.Session.SynoToken) {
+        return window.top.SYNO.SDS.Session.SynoToken;
+      }
+    } catch { /* cross-origin fallback */ }
+    return '';
+  }
+
+  async function getSynoToken(forceRefresh = false) {
+    if (!forceRefresh) {
+      const parentTok = readParentSynoToken();
+      if (parentTok) {
+        cachedSynoToken = parentTok;
+        return cachedSynoToken;
+      }
+      if (cachedSynoToken) return cachedSynoToken;
+    }
+    try {
+      const res = await fetch('/webman/login.cgi', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const text = await res.text();
+      const data = JSON.parse(text);
+      if (data && data.SynoToken) {
+        cachedSynoToken = data.SynoToken;
+        return cachedSynoToken;
+      }
+    } catch { /* ignore */ }
+    return cachedSynoToken;
+  }
+
+  async function apiRequest(method, action, { params = '', body = null, retried = false } = {}) {
+    const token = await getSynoToken(retried);
+    const headers = {};
+    if (token) headers['X-SYNO-TOKEN'] = token;
+    if (body !== null) headers['Content-Type'] = 'application/json';
+
+    const url = `${API_URL}?action=${encodeURIComponent(action)}${params}`;
+    const res = await fetch(url, {
+      method,
       credentials: 'same-origin',
       cache: 'no-store',
+      headers,
+      body: body !== null ? JSON.stringify(body) : undefined,
     });
-    const data = await res.json();
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text();
+    let data = null;
+    if (contentType.includes('application/json') || rawText.trim().startsWith('{')) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!data) {
+      if ((res.status === 403 || res.status === 401) && !retried) {
+        return apiRequest(method, action, { params, body, retried: true });
+      }
+      if (res.status === 404) {
+        throw new Error('套件未运行或入口已卸载，请在套件中心启动「RK NPU 监控检测」');
+      }
+      if (res.status === 403 || res.status === 401) {
+        throw new Error('DSM 登录会话或 CSRF 令牌已失效，请刷新 DSM 页面后重试');
+      }
+      throw new Error(`接口返回异常 (HTTP ${res.status})，套件可能未在运行`);
+    }
+
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
     return data;
   }
 
-  async function apiPost(action, body = {}) {
-    const res = await fetch(`${API_URL}?action=${encodeURIComponent(action)}`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json();
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
-    return data;
+  function apiGet(action, params = '') {
+    return apiRequest('GET', action, { params });
+  }
+
+  function apiPost(action, body = {}) {
+    return apiRequest('POST', action, { body });
   }
 
   function initTabs() {
@@ -283,8 +352,8 @@
     if (!st || !st.cameras || st.cameras.length === 0) {
       tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">${
         daemon.running
-          ? '暂未在 Surveillance Station 中发现摄像头或正在同步…'
-          : '服务未运行，启动后自动显示所有摄像头实时状态'
+          ? '暂未检测到运行中的摄像头（请确认 Surveillance Station 已启动并添加摄像头）'
+          : '检测服务未运行，点击上方“启动”后将显示摄像头实时状态'
       }</td></tr>`;
       return;
     }
@@ -358,6 +427,22 @@
       renderLogLines();
     } catch (err) {
       $('log-output').textContent = `加载日志失败：${err.message}`;
+      if ($('log-auto').checked) {
+        $('log-auto').checked = false;
+        syncLogAutoTimer();
+      }
+    }
+  }
+
+  function syncLogAutoTimer() {
+    if (logAutoTimer) {
+      clearInterval(logAutoTimer);
+      logAutoTimer = null;
+    }
+    if ($('log-auto').checked) {
+      logAutoTimer = setInterval(() => {
+        if (!document.hidden && activeTab === 'logs') refreshLogs();
+      }, 5000);
     }
   }
 
@@ -448,6 +533,7 @@
 
     $('log-filter').addEventListener('input', renderLogLines);
     $('log-lines').addEventListener('change', refreshLogs);
+    $('log-auto').addEventListener('change', syncLogAutoTimer);
     $('btn-log-refresh').addEventListener('click', refreshLogs);
   }
 
@@ -455,10 +541,4 @@
   initClassCheckboxes();
   bindEvents();
   refreshState(true);
-
-  setInterval(() => {
-    if (document.hidden) return;
-    if (activeTab === 'overview') refreshState(false);
-    if (activeTab === 'logs' && $('log-auto').checked) refreshLogs();
-  }, 5000);
 })();
