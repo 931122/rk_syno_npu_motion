@@ -1,5 +1,7 @@
 # rk_syno_npu_motion (`ss_mpp_motiond`)
 
+[![Telegram 交流群](https://img.shields.io/badge/Telegram-%E4%BA%A4%E6%B5%81%E7%BE%A4-26A5E4?logo=telegram&logoColor=white)](https://t.me/+VMPeOCvi7Q1hMTk1)
+
 面向 Rockchip RK3566 / RK3568（如 OEC-Turbo 等）DSM 移植版的 **Surveillance Station 硬件解码 + RKNPU 智能动作检测引擎**。
 
 直接挂载群晖 Surveillance Station 现有 SysV 共享内存视频流（**零二次拉流**），使用 Rockchip MPP 硬件解码 HEVC (H.265) / H.264，结合 RK3566/RK3568 内置 NPU（YOLOv5s INT8）实时识别人/车/宠物，并将事件原生回写至 Surveillance Station 9.3+ 的**事件中心（带缩略图）**与**监控中心时间轴**。
@@ -17,7 +19,8 @@
   - 启用/暂停总开关、检测后端（`auto` / `rknn` / `diff`）、目标识别类别勾选（人/车/宠物/全类别/自定义）；
   - RGA2 硬件加速开关、帧差预过滤开关、帧差采样间隔（`diff_interval_ms`）、NPU 推理间隔（`npu_interval_ms`）、亮度阈值；
   - 跟随群晖原生灵敏度/阈值/40×30 蓝框，或手动覆盖全局置信度 / 帧差比例 / NMS；
-  - 事件时长、冷却时间、RecLog 写回延迟、实时查看每路摄像头帧率/耗时/命中记录、NPU 频率温度与实时日志。
+  - 事件时长、冷却时间、RecLog 写回延迟、1 秒实时状态更新（每路摄像头帧率/耗时/命中记录、NPU 频率温度与实时日志）；
+  - **按摄像头独立 NPU 纳管策略**（跟随群晖 / 强制开启 / 强制停用）：支持对 H.265 等在群晖网页仅显示「停用」的摄像头一键强制由 RKNPU 接管检测并回写事件中心与时间轴。
 - **权限说明**：
   - 使用新版 [`rk_syno_pack`](https://github.com/931122/rk_syno_pack) 镜像已自动预置最小权限封装（`/usr/local/libexec/rk-npu-motion-ctl` + `/etc/sudoers.d/rk-npu-motion`），安装 SPK 后**零命令行开箱即用**；
   - 旧系统首次安装 SPK 后，打开桌面应用会自动提示执行一次初始化命令（SSH 或 DSM 任务计划以 root 运行一次，运行后检测进程会自动降权至非 root 的 `SurveillanceStation` 用户并清理旧版脚本钩子）：
@@ -153,3 +156,7 @@ make MPP_PREFIX=/path/to/mpp/usr RKNN_INC=/path/to/rknn-sdk/include
 ```
 
 如需离线安装，将编译产物及 `lib/`、`models/` 放入目录后执行 `sudo ./install.sh install` 即可。
+
+## 交流与反馈
+
+- Telegram 交流群：<https://t.me/+VMPeOCvi7Q1hMTk1>

@@ -18,3 +18,5 @@ cooldown=30
 write_lag=40
 reclog_only=0
 verbose=0
+force_cams=
+exclude_cams=

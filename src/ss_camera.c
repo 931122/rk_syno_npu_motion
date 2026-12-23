@@ -92,6 +92,7 @@ static int scan_recording_share(const char *share, struct ss_camera *cams,
 	while ((de = readdir(dir))) {
 		char camera_dir[SS_CAMERA_PATH_LEN];
 		char reclog[SS_CAMERA_PATH_LEN];
+		char cam_conf[SS_CAMERA_PATH_LEN];
 
 		if (de->d_name[0] == '.')
 			continue;
@@ -103,7 +104,10 @@ static int scan_recording_share(const char *share, struct ss_camera *cams,
 		if (path_join(reclog, sizeof(reclog), camera_dir,
 			      "@SSRECMETA/RecLog"))
 			continue;
-		if (!is_dir(reclog))
+		if (path_join(cam_conf, sizeof(cam_conf), camera_dir,
+			      "cam_settings.conf"))
+			continue;
+		if (!is_dir(reclog) && !path_exists(cam_conf))
 			continue;
 
 		add_camera(cams, max_cams, nr_cams, de->d_name, camera_dir);

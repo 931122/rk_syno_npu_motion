@@ -45,6 +45,8 @@ DEFAULT_CONFIG = {
     "write_lag": 40,
     "reclog_only": False,
     "verbose": False,
+    "force_cams": "",
+    "exclude_cams": "",
 }
 
 BOOL_KEYS = {
@@ -161,6 +163,10 @@ def load_config():
                     cfg[k] = v
                 elif k == "classes":
                     cfg[k] = v
+                elif k == "force_cams":
+                    cfg[k] = sanitize_cam_id_list(v)
+                elif k == "exclude_cams":
+                    cfg[k] = sanitize_cam_id_list(v)
     except OSError:
         pass
     return cfg
@@ -178,6 +184,29 @@ def sanitize_classes(val):
         if tok and tok not in cleaned:
             cleaned.append(tok)
     return ",".join(cleaned) if cleaned else DEFAULT_CONFIG["classes"]
+
+
+def sanitize_cam_id_list(val):
+    if val is None or val == "":
+        return ""
+    if isinstance(val, list):
+        items = [str(x) for x in val]
+    else:
+        raw = str(val).strip()
+        if not raw:
+            return ""
+        if raw.lower() in ("all", "*"):
+            return "all"
+        items = raw.split(",")
+    ids = []
+    for item in items:
+        tok = item.strip()
+        if tok.isdigit():
+            cid = int(tok)
+            if 0 < cid < 100000 and cid not in ids:
+                ids.append(cid)
+    ids.sort()
+    return ",".join(str(x) for x in ids)
 
 
 def save_config(payload):
@@ -210,6 +239,10 @@ def save_config(payload):
         cfg["detector"] = det
     if "classes" in payload:
         cfg["classes"] = sanitize_classes(payload["classes"])
+    if "force_cams" in payload:
+        cfg["force_cams"] = sanitize_cam_id_list(payload["force_cams"])
+    if "exclude_cams" in payload:
+        cfg["exclude_cams"] = sanitize_cam_id_list(payload["exclude_cams"])
 
     lines = [
         "# RKNPUMotion configuration (managed by DSM Web UI)",
@@ -233,6 +266,8 @@ def save_config(payload):
         f"write_lag={cfg['write_lag']}",
         f"reclog_only={'1' if cfg['reclog_only'] else '0'}",
         f"verbose={'1' if cfg['verbose'] else '0'}",
+        f"force_cams={cfg['force_cams']}",
+        f"exclude_cams={cfg['exclude_cams']}",
         "",
     ]
 
@@ -321,9 +356,10 @@ def read_system_metrics():
     }
 
 
-def read_daemon_status():
+def read_daemon_status(check_auth=True):
     pid = check_pid_running(PID_FILE)
     legacy_pid = 0 if pid else check_pid_running(LEGACY_PID_FILE)
+    running = bool(pid or legacy_pid)
     status_obj = None
     if os.path.exists(STATUS_FILE):
         try:
@@ -332,9 +368,12 @@ def read_daemon_status():
         except Exception:
             status_obj = None
 
-    ctl_ok, ctl_msg = run_ctl("check")
+    if check_auth or not running:
+        ctl_ok, ctl_msg = run_ctl("check")
+    else:
+        ctl_ok, ctl_msg = os.path.isfile(CTL_BIN), ""
     return {
-        "running": bool(pid or legacy_pid),
+        "running": running,
         "pid": pid or legacy_pid,
         "legacy_mode": bool(legacy_pid and not pid),
         "authorized": ctl_ok,
@@ -395,11 +434,12 @@ def main():
 
     if method == "GET":
         if action == "state":
+            is_poll = get_query_param("poll", "") == "1"
             send_json({
                 "ok": True,
                 "user": user,
                 "config": load_config(),
-                "daemon": read_daemon_status(),
+                "daemon": read_daemon_status(check_auth=not is_poll),
             })
         elif action == "logs":
             try:

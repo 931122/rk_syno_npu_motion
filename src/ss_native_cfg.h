@@ -17,6 +17,8 @@ struct ss_native_cam_cfg {
 	int cam_id;
 	int enabled;
 	char name[256];
+	char recording_path[512];
+	int video_type;       /* 3=H.264, 6=H.265, etc. */
 	int det_src;          /* -1=disable, 0=camera, 1=Surveillance Station */
 	int sensitivity;      /* 1..99 */
 	int threshold;        /* 1..99 */

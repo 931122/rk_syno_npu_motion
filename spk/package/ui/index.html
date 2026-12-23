@@ -13,12 +13,12 @@
         <img src="images/icon_48.png" alt="" class="brand-icon" width="36" height="36">
         <div>
           <h1>RK NPU 监控检测</h1>
-          <p class="subtitle">Rockchip MPP + RGA2 零拷贝 + RKNPU 智能动作检测中心 <span id="version-badge" class="badge badge-neutral">v1.2.0</span></p>
+          <p class="subtitle">Rockchip MPP + RGA2 零拷贝 + RKNPU 智能动作检测中心 <span id="version-badge" class="badge badge-neutral">v1.3.0</span></p>
         </div>
       </div>
       <div class="topbar-actions">
         <span id="service-pill" class="status-pill status-unknown" role="status" aria-live="polite">检测中…</span>
-        <button type="button" id="btn-refresh" class="btn btn-secondary">刷新</button>
+        <button type="button" id="sync-status" class="sync-chip" title="每 1 秒自动实时同步，点击可立即同步">连接中…</button>
       </div>
     </header>
 
@@ -53,9 +53,8 @@
             <div class="metric-main" id="metric-state">未运行</div>
             <div class="metric-sub" id="metric-uptime">等待状态同步…</div>
             <div class="card-actions">
-              <button type="button" class="btn btn-sm btn-primary" data-ctl="start">启动</button>
-              <button type="button" class="btn btn-sm btn-secondary" data-ctl="restart">重启</button>
-              <button type="button" class="btn btn-sm btn-danger" data-ctl="stop">停止</button>
+              <button type="button" id="btn-toggle-service" class="btn btn-sm btn-primary" data-ctl="start">启动</button>
+              <button type="button" id="btn-restart-service" class="btn btn-sm btn-secondary" data-ctl="restart" hidden>重启</button>
             </div>
           </article>
 
@@ -93,8 +92,8 @@
 
         <article class="card table-card">
           <div class="card-head">
-            <h2>摄像头实时状态</h2>
-            <span class="muted">在 Surveillance Station 网页「编辑 → 事件检测 → 动作」设为“按 Surveillance Station”即可自动托管</span>
+            <h2>摄像头实时状态与纳管策略</h2>
+            <span class="muted">默认跟随群晖“按 Surveillance Station”；对于 H.265 等群晖网页仅显示“停用”的摄像头，可在「NPU 纳管策略」直接选“强制开启”即时接管</span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -102,7 +101,8 @@
                 <tr>
                   <th scope="col">ID</th>
                   <th scope="col">摄像头名称</th>
-                  <th scope="col">检测来源</th>
+                  <th scope="col">群晖检测来源</th>
+                  <th scope="col">NPU 纳管策略</th>
                   <th scope="col">托管状态</th>
                   <th scope="col">视频流</th>
                   <th scope="col">加速</th>
@@ -112,7 +112,7 @@
                 </tr>
               </thead>
               <tbody id="cameras-tbody">
-                <tr><td colspan="9" class="empty-cell">正在加载摄像头状态…</td></tr>
+                <tr><td colspan="10" class="empty-cell">正在加载摄像头状态…</td></tr>
               </tbody>
             </table>
           </div>

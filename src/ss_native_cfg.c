@@ -160,6 +160,7 @@ static void fill_cam_row(sqlite3_stmt *stmt, struct ss_native_cam_cfg *cfg)
 {
 	const unsigned char *name;
 	const unsigned char *reg;
+	const unsigned char *rec_path;
 
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->cam_id = g_nsql.column_int(stmt, 0);
@@ -172,6 +173,10 @@ static void fill_cam_row(sqlite3_stmt *stmt, struct ss_native_cam_cfg *cfg)
 	cfg->short_live_sec = g_nsql.column_int(stmt, 6);
 	reg = g_nsql.column_text(stmt, 7);
 	parse_region_hex(reg ? (const char *)reg : NULL, cfg);
+	rec_path = g_nsql.column_text(stmt, 8);
+	snprintf(cfg->recording_path, sizeof(cfg->recording_path), "%s",
+		 rec_path ? (const char *)rec_path : "");
+	cfg->video_type = g_nsql.column_int(stmt, 9);
 
 	if (cfg->sensitivity <= 0 || cfg->sensitivity > 99)
 		cfg->sensitivity = 70;
@@ -215,7 +220,8 @@ int ss_native_load_all(const char *system_db,
 		"SELECT c.id, COALESCE(c.enabled, 1), COALESCE(c.name, ''), "
 		"       COALESCE(d.det_src, -1), COALESCE(d.sensitivity, 70), "
 		"       COALESCE(d.threshold, 10), COALESCE(d.shortlivesecond, 0), "
-		"       d.region "
+		"       d.region, COALESCE(c.recording_path, ''), "
+		"       COALESCE(c.video_type, 0) "
 		"FROM camera c "
 		"LEFT JOIN camdetsetting d "
 		"  ON d.cam_id = c.id AND d.type = 1 AND COALESCE(d.owner_ds_id, 0) = 0 "
@@ -270,7 +276,8 @@ int ss_native_load_camera(const char *system_db,
 		"SELECT c.id, COALESCE(c.enabled, 1), COALESCE(c.name, ''), "
 		"       COALESCE(d.det_src, -1), COALESCE(d.sensitivity, 70), "
 		"       COALESCE(d.threshold, 10), COALESCE(d.shortlivesecond, 0), "
-		"       d.region "
+		"       d.region, COALESCE(c.recording_path, ''), "
+		"       COALESCE(c.video_type, 0) "
 		"FROM camera c "
 		"LEFT JOIN camdetsetting d "
 		"  ON d.cam_id = c.id AND d.type = 1 AND COALESCE(d.owner_ds_id, 0) = 0 "
