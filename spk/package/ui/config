@@ -1,13 +1,20 @@
 {
-  ".url": {
+  "dsm_app.js": {
     "SYNO.SDS.RKNPUMotion.App": {
-      "type": "legacy",
-      "allUsers": false,
+      "type": "app",
       "title": "RK NPU 监控检测",
       "desc": "Rockchip MPP + RGA2 + RKNPU 智能动作检测配置与监控中心",
+      "appWindow": "SYNO.SDS.RKNPUMotion.MainWindow",
+      "depend": ["SYNO.SDS.RKNPUMotion.MainWindow"],
       "icon": "images/icon_{0}.png",
       "allowMultiInstance": false,
-      "url": "webman/3rdparty/RKNPUMotion/index.html"
+      "allUsers": false
+    },
+    "SYNO.SDS.RKNPUMotion.MainWindow": {
+      "type": "lib",
+      "title": "RK NPU 监控检测",
+      "icon": "images/icon_{0}.png",
+      "depend": []
     }
   }
 }
