@@ -43,20 +43,22 @@ curl -fsSL https://raw.githubusercontent.com/931122/rk_syno_npu_motion/main/inst
 curl -fsSL https://raw.githubusercontent.com/931122/rk_syno_npu_motion/main/install.sh | sudo sh -s -- uninstall --purge
 ```
 
-## 工作流架构
+## 工作流架构（v1.1.0 全硬件 DMA-BUF 零拷贝流水线）
 
 ```text
 Surveillance Station system.db (原生摄像头 / 动作检测配置)
-  + Surveillance Station SysV SHM (通过 /proc/<cpid>/cmdline 自动绑定 cam_id，零二次拉流)
-  -> Rockchip MPP 硬件解码 (自动识别 HEVC / H.264，使用真实帧长，0 CPU 软解)
-  -> Stage 1: 亮度帧差预筛 (遵循网页 40×30 蓝框检测区，静止画面 NPU 占用 0%)
-  -> Stage 2: RKNPU YOLOv5s INT8 推理 (person / vehicle / pet，单帧 ~60-85 ms)
+  + Surveillance Station SysV SHM (常驻只读槽位映射池，零二次拉流、零轮询 shmat/shmdt)
+  -> Rockchip MPP 硬件解码 (HEVC / H.264，优先 dma_heap+dma32 <4GB 缓冲，0 CPU 软解)
+  -> Stage 1: RGA2 硬件降采样亮度帧差 (默认每 200ms 缩至 160×90~256×144 Y400 cached 缓冲 + 预计算 ROI 掩码，静止画面 NPU 0%)
+  -> Stage 2: RGA2 硬件 NV12->RGB888 Letterbox -> RKNN DMA-BUF 零拷贝直达 NPU (YOLOv5s INT8，冷却期自动跳过冗余推理)
   -> 原生事件回写:
        1. /volume1/@surveillance/event_center.db (SS 9.3+ 「事件」应用，秒级可见)
-       2. /volume1/surveillance/@DetectionEvent/Motion/<cam_id>-<bucket> (320×180 JPEG 缩略图)
+       2. /volume1/surveillance/@DetectionEvent/Motion/<cam_id>-<bucket> (RGA2 硬件缩放 320×180 JPEG 缩略图)
        3. /volume1/@surveillance/detection_event.db (兼容 SS 9.1/9.2)
        4. @SSRECMETA/RecLog/<base> (动态识别 7/8 字节步长，监控中心时间轴橙色标记)
 ```
+
+> **向后兼容**：若运行在未开启 `/dev/rga` (`multi_rga`) 或 `/dev/dma_heap/*-dma32` 的旧内核上，程序会自动无缝回退至优化后的 CPU 预处理与帧差路径（也可用 `--no-rga` 手动切换）。
 
 ## 核心特性
 
@@ -67,18 +69,41 @@ Surveillance Station system.db (原生摄像头 / 动作检测配置)
   - 每 10 秒热重载网页改动，无需重启：
     - **灵敏度 `sensitivity` (1–99)** → RKNPU 置信度阈值 `0.80 - 0.005 * s`（如 `90` → `0.35`，`50` → `0.55`）；
     - **阈值 `threshold` (1–99)** → 帧差预筛面积比例 `max(2, t * 3 / 10)`‰；
-    - **40×30 检测区域网格** → 同时作用于帧差预筛像素与 NPU 目标检测框。
-- **不新增独立 systemd 服务（套件 Drop-in 钩子）**：
-  - 通过 `/etc/systemd/system/pkgctl-SurveillanceStation.service.d/ss-mpp-motiond.conf` 挂载到套件原有服务（兼容 DSM `systemd 219` `Type=oneshot`），随 Surveillance Station 套件同启同停，套件升级不覆盖。
+    - **40×30 检测区域网格** → 预计算采样掩码，同时作用于帧差预筛像素与 NPU 目标检测框。
+- **零外部库依赖的 RGA2 + RKNN 零拷贝加速（v1.1.0 新增）**：
+  - 直接封装 Rockchip `multi_rga` (`/dev/rga`) 内核 ioctl，无需额外捆绑 `librga.so`；
+  - MPP 解码帧（`dma_heap+dma32`）→ RGA2 硬件缩放/CSC/Letterbox → `system-uncached-dma32` → `rknn_create_mem_from_fd` + `rknn_set_io_mem` 全程零拷贝直达 NPU；
+  - 帧差预筛与 320×180 事件缩略图同样卸载至 RGA2，彻底消灭 ARM64 CPU 读取 write-combine DMA 内存的停顿；
+  - 冷却期（`--cooldown`，默认 30s）内自动跳过必然丢弃的冗余 NPU 推理与缩略图编码，防止单路持续触发挤占多路 NPU 算力；
+  - 支持 `--diff-interval-ms N`（默认 `200`，即 5Hz 帧差）与 `--no-rga` 参数。
+- **不新增独立 systemd 服务（套件 Drop-in 钩子 + 防重入 + 日志轮转）**：
+  - 通过 `/etc/systemd/system/pkgctl-SurveillanceStation.service.d/ss-mpp-motiond.conf` 挂载到套件原有服务（兼容 DSM `systemd 219` `Type=oneshot`），随 Surveillance Station 套件同启同停，套件升级不覆盖；
+  - 守护进程自带 PID 防重入检查与 4 MiB 自动日志轮转（`.old`），长期运行不爆盘。
 - **支持 HEVC (H.265) / H.264 自动切换**：自动探测 Annex-B NAL 头初始化对应 MPP 硬解器，解决群晖默认 H.264 扩展包无法软件检测 H.265 摄像头的问题。
 - **附带 Rockchip MPP DMA 缓存一致性补丁**：详见 [patches/mpp-drm-uncached-fallback.patch](patches/mpp-drm-uncached-fallback.patch)，解决无 `/dev/dma_heap/system-uncached` 的 Linux 5.10 内核上 `rkvdec2` 反复 `force_dequeue` / `cru reset` 的问题（Release 预编译包中的 `librockchip_mpp.so` 已内置该补丁）。
 
-## 实机参考指标（RK3566 OEC-Turbo 4G，2304×1296 HEVC）
+## 实机性能对比（RK3566 OEC-Turbo 4G，2304×1296 2K HEVC）
 
-- 单帧 NPU 推理：60–85 ms（INT8 YOLOv5s `640×640`）
-- 4 核整机 CPU 占用：约 6%–7.5%
-- 常驻内存（RSS）：约 50–65 MB
-- 连续运行 7+ 小时无崩溃，事件列表与时间轴橙色标记均正常显示
+### 单路优化前后对比
+
+| 指标 | v1.0.0（CPU 预处理 + 逐帧帧差） | v1.1.0（RGA2 + Zero-Copy + 常驻 SHM） | 提升 |
+| :--- | :---: | :---: | :---: |
+| 图像预处理耗时 (`pre_ms`) | 130 – 150 ms | **5.6 – 5.9 ms** | **快 24×** |
+| 单次推理总耗时 (`pre + npu`) | 185 – 210 ms | **58 – 65 ms** | **快 3.1×** |
+| 单路 Worker CPU 占用（单核 %） | 29.1% | **4.1% – 4.9%** | **降低 ~85%** |
+| 单路常驻内存（RSS） | ~60 MiB | **~28 – 31 MiB** | **降低 ~50%** |
+| 静态画面误触率 | 偶有像素噪点抖动 | **RGA2 硬件平均降采样，噪点归零** | 更稳更准 |
+
+### 8 路 2K H.265 实机全并发压测（RK3566 OEC-Turbo 4G）
+
+在 OEC-Turbo 实机同时运行 **8 路 `2304×1296` H.265 20fps** 实时硬解 + RGA2 硬件帧差，且其中 7 路强制关闭预过滤/冷却持续每 500ms 跑全图 YOLOv5s 推理：
+
+- **解码吞吐**：8 路全部满帧 ~20 FPS 解码（合计 ~160 FPS 2K HEVC），**0 次 `rkvdec2` reset，0 条 RGA 报错**；
+- **CPU 占用**：8 路合计仅 **~35% 单核**（4 核整机 CPU 利用率 **< 9%**）；
+- **NPU 负载**：仅用到 **600 MHz @ 68%**（最高可睿频至 900 MHz，仍有充足余量）；
+- **内存与 CMA**：每路 RSS ~28.5 MiB、CMA 消耗 **0 MB**（全部走 `dma32` 通用内存池，剩余可用内存 > 2.6 GiB）；
+- **温度**：SoC 温度仅 **~42°C**。
+- **推荐承载规模**：日常带帧差预过滤模式下，RK3566 可轻松承载 **6–8 路 2K（或 1 路 4K + 4–6 路 2K）** 全天候 AI 动作检测。
 
 ## 常用排查命令
 

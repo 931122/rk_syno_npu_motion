@@ -20,6 +20,7 @@ TARGET := ss_mpp_motiond
 SRCS   := \
 	src/ss_mpp_motiond.c \
 	src/rknn_detector.c \
+	src/rk_rga.c \
 	src/ss_event_db.c \
 	src/ss_native_cfg.c \
 	src/ss_reclog.c \

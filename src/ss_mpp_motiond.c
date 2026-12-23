@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "rk_rga.h"
 #include "rknn_detector.h"
 #include "ss_camera.h"
 #include "ss_event_db.h"
@@ -28,9 +29,11 @@
 #include <mpp_packet.h>
 #include <rk_mpi.h>
 
+#define SS_MPP_MOTIOND_VERSION "1.1.0"
 #define PROC_SYSVIPC_SHM "/proc/sysvipc/shm"
 #define DEFAULT_PIDFILE "/run/ss_mpp_motiond.pid"
 #define DEFAULT_LOGFILE "/var/log/surveillance/ss_mpp_motiond.log"
+#define LOG_ROTATE_BYTES (4U * 1024U * 1024U)
 #define MAX_SEGMENTS 1024
 #define MAX_GROUPS 64
 #define MAX_CAMERAS 64
@@ -42,9 +45,14 @@
 #define FRAME_PAYLOAD_OFF 36
 #define MIN_FRAME_PAYLOAD 256
 #define SAMPLE_STEP 32
-#define DETECTOR_WARMUP_FRAMES 15
+#define RGA_DIFF_MIN_W 160U
+#define RGA_DIFF_MIN_H 90U
+#define RGA_DIFF_MAX_W 256U
+#define RGA_DIFF_MAX_H 144U
+#define DETECTOR_WARMUP_SAMPLES 5
 #define EVENT_DESC_LEN 128
 #define NATIVE_CFG_RELOAD_SEC 10
+#define SHM_VERIFY_SEC 5
 
 enum stream_codec {
 	CODEC_AUTO = 0,
@@ -82,11 +90,25 @@ struct frame_info {
 	struct shm_seg seg;
 	struct frame_hdr hdr;
 	size_t payload_off;
+	int slot_idx;
 	uint8_t nal;
 	uint8_t hevc_type;
 	uint8_t h264_type;
 	enum stream_codec detected_codec;
 	bool is_keyframe;
+};
+
+struct shm_slot_map {
+	unsigned long long key;
+	int shmid;
+	const uint8_t *addr;
+	size_t size;
+};
+
+struct shm_stream_map {
+	unsigned long long first_key;
+	unsigned int count;
+	struct shm_slot_map slots[MAX_STREAM_SLOTS];
 };
 
 struct stream_group {
@@ -105,11 +127,31 @@ struct stream_group {
 struct detector {
 	enum detector_mode mode;
 	struct rknn_detector *rknn;
+	struct rk_rga_ctx *rga;
+	bool rga_owned;
+	bool disable_rga;
+	bool rga_diff_failed_logged;
+	struct rk_dmabuf diff_dmabuf;
+	struct rk_dmabuf thumb_dmabuf;
 	uint8_t *prev;
+	uint8_t *cur;
+	uint8_t *roi_mask;
 	size_t prev_len;
+	size_t buf_cap;
+	unsigned int grid_w;
+	unsigned int grid_h;
+	unsigned int grid_src_w;
+	unsigned int grid_src_h;
+	bool grid_is_rga;
+	uint32_t roi_gen;
+	uint32_t grid_roi_gen;
 	uint64_t frames;
+	uint64_t diff_checks;
+	uint64_t diff_rga_checks;
 	uint64_t npu_inferences;
+	uint64_t last_diff_ms;
 	uint64_t last_npu_ms;
+	unsigned int diff_interval_ms;
 	unsigned int npu_interval_ms;
 	unsigned int warmup_remaining;
 	unsigned int threshold;
@@ -153,6 +195,7 @@ struct options {
 	unsigned int write_lag;
 	unsigned int threshold;
 	unsigned int ratio_permille;
+	unsigned int diff_interval_ms;
 	unsigned int npu_interval_ms;
 	float conf_threshold;
 	float nms_threshold;
@@ -162,6 +205,7 @@ struct options {
 	bool daemonize;
 	bool use_native_cfg;
 	bool no_prefilter;
+	bool no_rga;
 	bool reclog_only;
 	bool list_groups;
 	bool dry_run;
@@ -237,8 +281,10 @@ static void usage(const char *prog)
 		"  --classes CSV|all      target COCO classes, default person,bicycle,car,motorcycle,bus,truck,cat,dog\n"
 		"  --conf FLOAT           override RKNN confidence threshold (otherwise derived from native sensitivity)\n"
 		"  --nms FLOAT            RKNN NMS IoU threshold, default 0.45\n"
+		"  --diff-interval-ms N   minimum ms between luma diff checks, default 200 (0 = every frame)\n"
 		"  --npu-interval-ms N    minimum ms between NPU inferences, default 500\n"
 		"  --no-prefilter         run NPU on schedule without luma diff prefilter\n"
+		"  --no-rga               disable /dev/rga RGA2 hardware acceleration (force CPU)\n"
 		"  --no-native-cfg        ignore native camdetsetting sensitivity/threshold/region\n"
 		"  --detection-db FILE    detection_event.db path, default %s\n"
 		"  --reclog-only          only mark RecLog, skip detection_event.db & thumbnails\n"
@@ -626,7 +672,7 @@ static unsigned long long ctrl_first_frame_key(const struct shm_seg *seg)
 
 static int group_frame_count(const struct shm_seg *segs, int n,
 			     unsigned long long first_key,
-			     struct stream_group *grp)
+			     struct stream_group *grp, bool quick)
 {
 	unsigned int i;
 
@@ -642,6 +688,8 @@ static int group_frame_count(const struct shm_seg *segs, int n,
 		if (!seg)
 			break;
 		grp->slots = i + 1;
+		if (quick && grp->frames >= 2)
+			continue;
 		if (parse_frame_segment(seg, &fi))
 			continue;
 
@@ -658,8 +706,9 @@ static int group_frame_count(const struct shm_seg *segs, int n,
 	return (int)grp->frames;
 }
 
-static int find_groups(const struct shm_seg *segs, int n,
-		       struct stream_group *groups, int max_groups)
+static int find_groups_ex(const struct shm_seg *segs, int n,
+			  struct stream_group *groups, int max_groups,
+			  bool quick)
 {
 	struct shm_seg sorted[MAX_SEGMENTS];
 	int i, nr = 0;
@@ -674,7 +723,7 @@ static int find_groups(const struct shm_seg *segs, int n,
 		first_key = ctrl_first_frame_key(&sorted[i]);
 		if (!first_key)
 			continue;
-		if (!group_frame_count(sorted, n, first_key, &grp))
+		if (!group_frame_count(sorted, n, first_key, &grp, quick))
 			continue;
 		if (!grp.valid)
 			continue;
@@ -686,6 +735,12 @@ static int find_groups(const struct shm_seg *segs, int n,
 	}
 
 	return nr;
+}
+
+static int find_groups(const struct shm_seg *segs, int n,
+		       struct stream_group *groups, int max_groups)
+{
+	return find_groups_ex(segs, n, groups, max_groups, false);
 }
 
 static int cmd_list_groups(const char *system_db)
@@ -768,69 +823,167 @@ static int select_group(const struct shm_seg *segs, int n, int group_index,
 	return 0;
 }
 
-static int collect_frames(const struct shm_seg *segs, int n,
-			  unsigned long long first_key, unsigned int slots,
-			  struct frame_info *frames, int max)
+static void shm_stream_detach(struct shm_stream_map *map)
 {
-	int i, nr = 0;
+	unsigned int i;
 
-	for (i = 0; i < n && nr < max; i++) {
-		if (segs[i].key < first_key || segs[i].key >= first_key + slots)
+	if (!map)
+		return;
+	for (i = 0; i < map->count; i++) {
+		if (map->slots[i].addr)
+			shmdt(map->slots[i].addr);
+	}
+	memset(map, 0, sizeof(*map));
+}
+
+static int shm_stream_attach(const struct shm_seg *segs, int n,
+			     unsigned long long first_key, unsigned int slots,
+			     struct shm_stream_map *map)
+{
+	unsigned int i;
+
+	shm_stream_detach(map);
+	if (!first_key || !slots)
+		return -EINVAL;
+	if (slots > MAX_STREAM_SLOTS)
+		slots = MAX_STREAM_SLOTS;
+
+	map->first_key = first_key;
+	for (i = 0; i < slots; i++) {
+		const struct shm_seg *seg = find_seg_by_key(segs, n, first_key + i);
+		const void *addr = NULL;
+		unsigned long long size = 0;
+
+		if (!seg || seg->size < 64 || seg->size > 4 * 1024 * 1024)
 			continue;
-		if (!parse_frame_segment(&segs[i], &frames[nr]))
-			nr++;
+		if (attach_seg(seg->shmid, &addr, &size))
+			continue;
+
+		map->slots[map->count].key = seg->key;
+		map->slots[map->count].shmid = seg->shmid;
+		map->slots[map->count].addr = (const uint8_t *)addr;
+		map->slots[map->count].size = (size_t)size;
+		map->count++;
 	}
 
-	qsort(frames, (size_t)nr, sizeof(frames[0]), cmp_frame_time);
+	if (map->count < 2) {
+		shm_stream_detach(map);
+		return -ENOENT;
+	}
+	return 0;
+}
+
+static bool shm_stream_alive(const struct shm_stream_map *map)
+{
+	struct shmid_ds ds;
+
+	if (!map || map->count < 2)
+		return false;
+	if (shmctl(map->slots[0].shmid, IPC_STAT, &ds) < 0)
+		return false;
+	if (ds.shm_perm.mode & SHM_DEST)
+		return false;
+	return true;
+}
+
+static int shm_stream_collect(const struct shm_stream_map *map,
+			      uint64_t last_timestamp, bool filter_old,
+			      struct frame_info *frames, int max)
+{
+	unsigned int i;
+	int nr = 0;
+
+	for (i = 0; i < map->count && nr < max; i++) {
+		const struct shm_slot_map *slot = &map->slots[i];
+		const uint8_t *buf = slot->addr;
+		struct frame_info fi;
+		uint32_t flen;
+		size_t off;
+		uint64_t ts;
+
+		if (!buf || slot->size < 64)
+			continue;
+
+		memset(&fi, 0, sizeof(fi));
+		read_frame_header(buf, &fi.hdr);
+		if (fi.hdr.valid != 1)
+			continue;
+
+		ts = frame_timestamp(&fi);
+		if (filter_old && ts <= last_timestamp)
+			continue;
+
+		flen = frame_actual_len(&fi.hdr);
+		if (flen < MIN_FRAME_PAYLOAD)
+			continue;
+		if (find_payload(buf, slot->size, &off) ||
+		    flen + off > slot->size)
+			continue;
+
+		fi.seg.key = slot->key;
+		fi.seg.shmid = slot->shmid;
+		fi.seg.size = slot->size;
+		fi.payload_off = off;
+		fi.slot_idx = (int)i;
+		fi.nal = buf[off + 4];
+		fi.hevc_type = (fi.nal >> 1) & 0x3f;
+		fi.h264_type = fi.nal & 0x1f;
+		probe_nal_stream(buf + off, flen,
+				 &fi.detected_codec, &fi.is_keyframe);
+		if (fi.hdr.frame_type == 2)
+			fi.is_keyframe = true;
+
+		frames[nr++] = fi;
+	}
+
+	if (nr > 1)
+		qsort(frames, (size_t)nr, sizeof(frames[0]), cmp_frame_time);
 	return nr;
 }
 
-static int copy_frame_payload(const struct frame_info *fi, uint8_t **out,
-			      size_t *out_len)
+static int copy_frame_payload_mapped(const struct shm_stream_map *map,
+				     const struct frame_info *fi,
+				     uint8_t **buf_inout, size_t *cap_inout,
+				     size_t *out_len)
 {
+	const struct shm_slot_map *slot;
 	const uint8_t *buf;
-	const void *addr;
-	unsigned long long size;
 	struct frame_hdr before, after;
 	size_t payload_off;
-	int ret;
+	uint32_t flen;
 
-	ret = attach_seg(fi->seg.shmid, &addr, &size);
-	if (ret)
-		return ret;
+	if (!map || !fi || fi->slot_idx < 0 ||
+	    (unsigned int)fi->slot_idx >= map->count)
+		return -EINVAL;
 
-	buf = addr;
+	slot = &map->slots[fi->slot_idx];
+	buf = slot->addr;
 	read_frame_header(buf, &before);
-	uint32_t flen = frame_actual_len(&before);
+	flen = frame_actual_len(&before);
 	if (!same_frame(&fi->hdr, &before) ||
 	    flen < MIN_FRAME_PAYLOAD ||
-	    find_payload(buf, (size_t)size, &payload_off) ||
-	    payload_off + flen > size) {
-		ret = -EINVAL;
-		goto out_detach;
+	    find_payload(buf, slot->size, &payload_off) ||
+	    payload_off + flen > slot->size)
+		return -EINVAL;
+
+	if (flen > *cap_inout) {
+		size_t ncap = flen < 262144 ? 262144 : ((size_t)flen + 65535) & ~(size_t)65535;
+		uint8_t *nbuf = realloc(*buf_inout, ncap);
+
+		if (!nbuf)
+			return -ENOMEM;
+		*buf_inout = nbuf;
+		*cap_inout = ncap;
 	}
 
-	*out = malloc(flen);
-	if (!*out) {
-		ret = -ENOMEM;
-		goto out_detach;
-	}
-
-	memcpy(*out, buf + payload_off, flen);
+	memcpy(*buf_inout, buf + payload_off, flen);
 	__sync_synchronize();
 	read_frame_header(buf, &after);
-	if (!same_frame(&before, &after)) {
-		free(*out);
-		*out = NULL;
-		ret = -EAGAIN;
-		goto out_detach;
-	}
-	*out_len = flen;
-	ret = 0;
+	if (!same_frame(&before, &after))
+		return -EAGAIN;
 
-out_detach:
-	shmdt(addr);
-	return ret;
+	*out_len = flen;
+	return 0;
 }
 
 static int decoder_init(struct mpp_decoder *dec, enum stream_codec codec,
@@ -957,13 +1110,31 @@ static int decoder_info_change(struct mpp_decoder *dec, MppFrame frame)
 	size = (RK_U32)frame_size;
 
 	if (!dec->frame_group) {
-		ret = mpp_buffer_group_get_internal(&dec->frame_group,
-				MPP_BUFFER_TYPE_DRM);
-		if (ret)
+		static const struct {
+			MppBufferType type;
+			const char *name;
+		} modes[] = {
+			{ MPP_BUFFER_TYPE_DMA_HEAP | MPP_BUFFER_FLAGS_DMA32, "dma_heap+dma32" },
+			{ MPP_BUFFER_TYPE_DRM | MPP_BUFFER_FLAGS_DMA32, "drm+dma32" },
+			{ MPP_BUFFER_TYPE_DRM, "drm" },
+		};
+		size_t i;
+
+		ret = MPP_NOK;
+		for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+			ret = mpp_buffer_group_get_internal(&dec->frame_group,
+							    modes[i].type);
+			if (ret == MPP_OK) {
+				printf("mpp: frame buffer group=%s frame_size=%u limit=20\n",
+				       modes[i].name, (unsigned int)size);
+				break;
+			}
+		}
+		if (ret != MPP_OK)
 			return -EIO;
 	}
 
-	ret = mpp_buffer_group_limit_config(dec->frame_group, size, 30);
+	ret = mpp_buffer_group_limit_config(dec->frame_group, size, 20);
 	if (ret)
 		return -EIO;
 	ret = dec->mpi->control(dec->ctx, MPP_DEC_SET_EXT_BUF_GROUP,
@@ -979,16 +1150,19 @@ static void apply_native_cfg_to_detector(struct detector *det,
 					 const struct ss_native_cam_cfg *ncfg,
 					 bool log_change)
 {
-	bool changed = !det->use_native_cfg ||
+	bool roi_changed = !det->use_native_cfg ||
+			   det->native_cfg.has_region != ncfg->has_region ||
+			   memcmp(det->native_cfg.region, ncfg->region,
+				  sizeof(ncfg->region)) != 0;
+	bool changed = roi_changed ||
 		       det->native_cfg.det_src != ncfg->det_src ||
 		       det->native_cfg.sensitivity != ncfg->sensitivity ||
-		       det->native_cfg.threshold != ncfg->threshold ||
-		       det->native_cfg.has_region != ncfg->has_region ||
-		       memcmp(det->native_cfg.region, ncfg->region,
-			      sizeof(ncfg->region)) != 0;
+		       det->native_cfg.threshold != ncfg->threshold;
 
 	det->native_cfg = *ncfg;
 	det->use_native_cfg = true;
+	if (roi_changed)
+		det->roi_gen++;
 
 	if (!opt->ratio_explicit)
 		det->ratio_permille = ss_native_ratio_from_threshold(ncfg->threshold);
@@ -1006,15 +1180,226 @@ static void apply_native_cfg_to_detector(struct detector *det,
 	}
 }
 
-static int detector_frame(struct detector *det, MppFrame frame, bool *motion)
+static void detector_init_rga(struct detector *det)
+{
+	det->diff_dmabuf.fd = -1;
+	det->thumb_dmabuf.fd = -1;
+
+	if (det->disable_rga)
+		return;
+
+	if (det->rknn)
+		det->rga = rknn_detector_rga_ctx(det->rknn);
+
+	if (!det->rga) {
+		if (rk_rga_open(&det->rga) == 0)
+			det->rga_owned = true;
+	}
+
+	if (det->rga) {
+		size_t diff_bytes = (size_t)RGA_DIFF_MAX_W * RGA_DIFF_MAX_H * 3 / 2;
+
+		if (rk_dmabuf_alloc(&det->diff_dmabuf, diff_bytes, true) != 0) {
+			det->diff_dmabuf.fd = -1;
+		} else {
+			printf("rga2: luma diff accelerator ready (%s, heap=%s)\n",
+			       det->rga->version, det->diff_dmabuf.heap_name);
+		}
+	}
+}
+
+static void detector_reset_diff(struct detector *det)
+{
+	det->prev_len = 0;
+	det->last_diff_ms = 0;
+	det->warmup_remaining = DETECTOR_WARMUP_SAMPLES;
+}
+
+static void detector_cleanup(struct detector *det)
+{
+	ss_jpeg_free(&det->last_thumb);
+	free(det->prev);
+	free(det->cur);
+	free(det->roi_mask);
+	rk_dmabuf_free(&det->diff_dmabuf);
+	rk_dmabuf_free(&det->thumb_dmabuf);
+	if (det->rga_owned)
+		rk_rga_close(det->rga);
+	rknn_detector_destroy(det->rknn);
+	det->prev = NULL;
+	det->cur = NULL;
+	det->roi_mask = NULL;
+	det->rga = NULL;
+	det->rknn = NULL;
+}
+
+static int detector_prepare_grid(struct detector *det,
+				 unsigned int src_w, unsigned int src_h,
+				 unsigned int gw, unsigned int gh,
+				 bool is_rga)
+{
+	size_t need = (size_t)gw * gh;
+	bool geom_changed = det->grid_w != gw || det->grid_h != gh ||
+			    det->grid_src_w != src_w || det->grid_src_h != src_h ||
+			    det->grid_is_rga != is_rga;
+	bool mask_stale = geom_changed || det->grid_roi_gen != det->roi_gen;
+
+	if (need > det->buf_cap) {
+		uint8_t *p = malloc(need);
+		uint8_t *c = malloc(need);
+		uint8_t *m = malloc(need);
+
+		if (!p || !c || !m) {
+			free(p);
+			free(c);
+			free(m);
+			return -ENOMEM;
+		}
+		free(det->prev);
+		free(det->cur);
+		free(det->roi_mask);
+		det->prev = p;
+		det->cur = c;
+		det->roi_mask = m;
+		det->buf_cap = need;
+		det->prev_len = 0;
+		mask_stale = true;
+	} else if (geom_changed) {
+		det->prev_len = 0;
+	}
+
+	if (mask_stale) {
+		unsigned int gx, gy;
+		size_t pos = 0;
+		bool use_roi = det->use_native_cfg && det->native_cfg.has_region;
+
+		if (!use_roi) {
+			memset(det->roi_mask, 1, need);
+		} else {
+			for (gy = 0; gy < gh; gy++) {
+				unsigned int sy = is_rga ?
+					(unsigned int)(((uint64_t)gy * src_h + src_h / 2) / gh) :
+					gy * SAMPLE_STEP;
+				if (sy >= src_h)
+					sy = src_h - 1;
+				for (gx = 0; gx < gw; gx++) {
+					unsigned int sx = is_rga ?
+						(unsigned int)(((uint64_t)gx * src_w + src_w / 2) / gw) :
+						gx * SAMPLE_STEP;
+					if (sx >= src_w)
+						sx = src_w - 1;
+					det->roi_mask[pos++] =
+						ss_native_region_hit_xy(&det->native_cfg,
+									sx, sy,
+									src_w, src_h) ? 1 : 0;
+				}
+			}
+		}
+
+		det->grid_w = gw;
+		det->grid_h = gh;
+		det->grid_src_w = src_w;
+		det->grid_src_h = src_h;
+		det->grid_is_rga = is_rga;
+		det->grid_roi_gen = det->roi_gen;
+	}
+
+	return 0;
+}
+
+static void detector_capture_thumb(struct detector *det, int src_fd,
+				   const uint8_t *nv12,
+				   unsigned int width, unsigned int height,
+				   unsigned int hstride, unsigned int vstride)
+{
+	ss_jpeg_free(&det->last_thumb);
+
+	if (det->rga && src_fd >= 0) {
+		size_t thumb_bytes = (size_t)SS_THUMB_WIDTH * SS_THUMB_HEIGHT * 3;
+
+		if (det->thumb_dmabuf.fd < 0)
+			rk_dmabuf_alloc(&det->thumb_dmabuf, thumb_bytes, true);
+
+		if (det->thumb_dmabuf.fd >= 0 &&
+		    rk_rga_nv12_to_rgb_scale(det->rga, src_fd,
+					     width, height, hstride, vstride,
+					     &det->thumb_dmabuf,
+					     SS_THUMB_WIDTH, SS_THUMB_HEIGHT) == 0) {
+			int jret;
+
+			rk_dmabuf_sync(&det->thumb_dmabuf, true, true, false);
+			jret = ss_jpeg_encode_rgb((const uint8_t *)det->thumb_dmabuf.virt,
+						  SS_THUMB_WIDTH, SS_THUMB_HEIGHT,
+						  75, &det->last_thumb);
+			rk_dmabuf_sync(&det->thumb_dmabuf, false, true, false);
+			if (jret == 0)
+				return;
+		}
+	}
+
+	if (nv12) {
+		ss_jpeg_encode_nv12(nv12, width, height, hstride, vstride,
+				    SS_THUMB_WIDTH, SS_THUMB_HEIGHT,
+				    75, &det->last_thumb);
+	}
+}
+
+static unsigned int compute_luma_diff(const uint8_t *cur, uint8_t *prev,
+				      const uint8_t *roi_mask, size_t len,
+				      bool has_prev, bool use_roi,
+				      unsigned int threshold,
+				      unsigned int *out_samples,
+				      unsigned int *out_changed)
+{
+	size_t i;
+	unsigned int samples = 0, changed = 0;
+	int thr = (int)threshold;
+
+	if (has_prev) {
+		if (!use_roi) {
+			samples = (unsigned int)len;
+			for (i = 0; i < len; i++) {
+				int d = (int)cur[i] - (int)prev[i];
+
+				if (d < 0)
+					d = -d;
+				if (d >= thr)
+					changed++;
+			}
+		} else {
+			for (i = 0; i < len; i++) {
+				if (!roi_mask[i])
+					continue;
+				int d = (int)cur[i] - (int)prev[i];
+
+				if (d < 0)
+					d = -d;
+				if (d >= thr)
+					changed++;
+				samples++;
+			}
+		}
+	}
+
+	memcpy(prev, cur, len);
+	*out_samples = samples;
+	*out_changed = changed;
+	return samples ? (changed * 1000U / samples) : 0;
+}
+
+static int detector_frame(struct detector *det, MppFrame frame,
+			  time_t now_sec, time_t next_write, bool *motion)
 {
 	MppBuffer buf;
-	uint8_t *ptr;
-	uint8_t *cur;
+	const uint8_t *ptr = NULL;
+	int src_fd;
 	unsigned int width, height, hstride, vstride;
-	unsigned int x, y, samples = 0, changed = 0, ratio = 0;
-	size_t need, pos = 0;
+	unsigned int samples = 0, changed = 0, ratio = 0;
+	uint64_t now_ms;
 	bool diff_hit = false;
+	bool used_rga_diff = false;
+	bool use_roi;
+	bool in_cooldown;
 
 	*motion = false;
 
@@ -1027,10 +1412,6 @@ static int detector_frame(struct detector *det, MppFrame frame, bool *motion)
 	if (!buf)
 		return -EINVAL;
 
-	ptr = mpp_buffer_get_ptr(buf);
-	if (!ptr)
-		return -EINVAL;
-
 	width = mpp_frame_get_width(frame);
 	height = mpp_frame_get_height(frame);
 	hstride = mpp_frame_get_hor_stride(frame);
@@ -1038,78 +1419,127 @@ static int detector_frame(struct detector *det, MppFrame frame, bool *motion)
 	if (!width || !height || hstride < width || vstride < height)
 		return -EINVAL;
 
-	need = ((width + SAMPLE_STEP - 1) / SAMPLE_STEP) *
-	       ((height + SAMPLE_STEP - 1) / SAMPLE_STEP);
-	cur = malloc(need);
-	if (!cur)
-		return -ENOMEM;
-
-	for (y = 0; y < height; y += SAMPLE_STEP) {
-		for (x = 0; x < width; x += SAMPLE_STEP) {
-			uint8_t v = ptr[y * hstride + x];
-			bool in_roi = !det->use_native_cfg ||
-				      ss_native_region_hit_xy(&det->native_cfg,
-							      x, y, width, height);
-
-			cur[pos] = v;
-			if (in_roi) {
-				if (det->prev && pos < det->prev_len) {
-					int d = (int)v - det->prev[pos];
-
-					if (d < 0)
-						d = -d;
-					if ((unsigned int)d >= det->threshold)
-						changed++;
-				}
-				samples++;
-			}
-			pos++;
-		}
-	}
-
-	if (det->prev && samples) {
-		ratio = changed * 1000U / samples;
-		if (ratio >= det->ratio_permille)
-			diff_hit = true;
-	}
-
-	free(det->prev);
-	det->prev = cur;
-	det->prev_len = pos;
 	det->frames++;
-
-	if (det->warmup_remaining) {
-		det->warmup_remaining--;
-		if (det->verbose)
-			printf("frame %ux%u stride=%ux%u warmup=%u\n",
-			       width, height, hstride, vstride,
-			       det->warmup_remaining);
-		return 0;
-	}
 
 	/* If native cfg is loaded and user disabled By Surveillance Station, idle quietly */
 	if (det->use_native_cfg && det->native_cfg.det_src != SS_DET_SRC_SURVEILLANCE)
 		return 0;
 
+	now_ms = monotonic_ms_u64();
+	if (det->diff_interval_ms > 0 && det->last_diff_ms != 0 &&
+	    now_ms - det->last_diff_ms < det->diff_interval_ms)
+		return 0;
+	det->last_diff_ms = now_ms;
+
+	src_fd = mpp_buffer_get_fd(buf);
+	use_roi = det->use_native_cfg && det->native_cfg.has_region;
+
+	if (det->rga && det->diff_dmabuf.fd >= 0 && src_fd >= 0) {
+		unsigned int gw = (width + 14U) / 15U;
+		unsigned int gh = (height + 14U) / 15U;
+
+		if (gw < RGA_DIFF_MIN_W)
+			gw = RGA_DIFF_MIN_W;
+		if (gh < RGA_DIFF_MIN_H)
+			gh = RGA_DIFF_MIN_H;
+		gw = (gw + 3U) & ~3U;
+		gh = (gh + 1U) & ~1U;
+		if (gw > RGA_DIFF_MAX_W)
+			gw = RGA_DIFF_MAX_W;
+		if (gh > RGA_DIFF_MAX_H)
+			gh = RGA_DIFF_MAX_H;
+
+		if (width <= gw * 16U && height <= gh * 16U &&
+		    detector_prepare_grid(det, width, height, gw, gh, true) == 0) {
+			int rret = rk_rga_nv12_to_luma(det->rga, src_fd,
+						       width, height,
+						       hstride, vstride,
+						       &det->diff_dmabuf,
+						       gw, gh);
+			if (rret == 0) {
+				size_t need = (size_t)gw * gh;
+
+				rk_dmabuf_sync(&det->diff_dmabuf, true, true, false);
+				ratio = compute_luma_diff(
+					(const uint8_t *)det->diff_dmabuf.virt,
+					det->prev, det->roi_mask, need,
+					det->prev_len == need, use_roi,
+					det->threshold, &samples, &changed);
+				rk_dmabuf_sync(&det->diff_dmabuf, false, true, false);
+				det->prev_len = need;
+				used_rga_diff = true;
+				det->diff_rga_checks++;
+			} else if (!det->rga_diff_failed_logged) {
+				det->rga_diff_failed_logged = true;
+				fprintf(stderr,
+					"rga2: luma diff blit failed (%d), falling back to CPU\n",
+					rret);
+			}
+		}
+	}
+
+	if (!used_rga_diff) {
+		unsigned int gw = (width + SAMPLE_STEP - 1) / SAMPLE_STEP;
+		unsigned int gh = (height + SAMPLE_STEP - 1) / SAMPLE_STEP;
+		size_t need = (size_t)gw * gh;
+		unsigned int x, y;
+		size_t pos = 0;
+
+		ptr = mpp_buffer_get_ptr(buf);
+		if (!ptr)
+			return -EINVAL;
+		if (detector_prepare_grid(det, width, height, gw, gh, false))
+			return -ENOMEM;
+
+		for (y = 0; y < height; y += SAMPLE_STEP) {
+			const uint8_t *row = ptr + (size_t)y * hstride;
+
+			for (x = 0; x < width; x += SAMPLE_STEP)
+				det->cur[pos++] = row[x];
+		}
+		ratio = compute_luma_diff(det->cur, det->prev, det->roi_mask,
+					  need, det->prev_len == need, use_roi,
+					  det->threshold, &samples, &changed);
+		det->prev_len = need;
+	}
+
+	det->diff_checks++;
+	if (samples && ratio >= det->ratio_permille)
+		diff_hit = true;
+
+	if (det->warmup_remaining) {
+		det->warmup_remaining--;
+		if (det->verbose)
+			printf("frame %ux%u stride=%ux%u warmup=%u diff_backend=%s\n",
+			       width, height, hstride, vstride,
+			       det->warmup_remaining,
+			       used_rga_diff ? "rga2" : "cpu");
+		return 0;
+	}
+
+	in_cooldown = (next_write > 0 && now_sec < next_write);
+
 	if (det->mode == DET_RKNN && det->rknn) {
-		bool run_npu = !det->prefilter || diff_hit;
-		uint64_t now_ms = monotonic_ms_u64();
+		bool run_npu = !in_cooldown && (!det->prefilter || diff_hit);
 
 		if (run_npu &&
 		    (det->last_npu_ms == 0 ||
 		     now_ms - det->last_npu_ms >= det->npu_interval_ms)) {
 			struct rknn_detection hits[RKNN_MAX_DETECTIONS];
 			struct rknn_detection filtered[RKNN_MAX_DETECTIONS];
+			struct rknn_detect_timing timing;
 			unsigned int nr_hits = 0, nr_filt = 0, h;
-			double infer_ms = 0.0;
 			int rret;
 
+			if (!ptr)
+				ptr = mpp_buffer_get_ptr(buf);
+			memset(&timing, 0, sizeof(timing));
 			det->last_npu_ms = now_ms;
-			rret = rknn_detector_detect_nv12(det->rknn, ptr,
-							 width, height,
-							 hstride, vstride,
-							 hits, RKNN_MAX_DETECTIONS,
-							 &nr_hits, &infer_ms);
+			rret = rknn_detector_detect_nv12_dmabuf(
+				det->rknn, src_fd, ptr,
+				width, height, hstride, vstride,
+				hits, RKNN_MAX_DETECTIONS,
+				&nr_hits, &timing);
 			if (rret) {
 				fprintf(stderr, "rknn: detect failed (%d)\n", rret);
 			} else {
@@ -1127,51 +1557,58 @@ static int detector_frame(struct detector *det, MppFrame frame, bool *motion)
 					rknn_detector_format_summary(filtered, nr_filt,
 								     det->last_desc,
 								     sizeof(det->last_desc));
-					if (det->capture_thumb) {
-						ss_jpeg_free(&det->last_thumb);
-						ss_jpeg_encode_nv12(ptr, width, height,
-								    hstride, vstride,
-								    SS_THUMB_WIDTH,
-								    SS_THUMB_HEIGHT,
-								    75, &det->last_thumb);
-					}
-					printf("npu hit: %ux%u diff_ratio=%u infer=%.1fms %s\n",
-					       width, height, ratio, infer_ms,
+					if (det->capture_thumb)
+						detector_capture_thumb(det, src_fd, ptr,
+								       width, height,
+								       hstride, vstride);
+					printf("npu hit: %ux%u diff_ratio=%u pre=%.1fms(%s%s) npu=%.1fms total=%.1fms %s\n",
+					       width, height, ratio,
+					       timing.pre_ms,
+					       timing.used_rga ? "rga2" : "cpu",
+					       timing.zero_copy ? "/zc" : "",
+					       timing.npu_ms, timing.total_ms,
 					       det->last_desc);
 				} else if (det->verbose) {
-					printf("npu miss: %ux%u diff_ratio=%u infer=%.1fms raw_hits=%u\n",
-					       width, height, ratio, infer_ms, nr_hits);
+					printf("npu miss: %ux%u diff_ratio=%u pre=%.1fms(%s%s) npu=%.1fms total=%.1fms raw_hits=%u\n",
+					       width, height, ratio,
+					       timing.pre_ms,
+					       timing.used_rga ? "rga2" : "cpu",
+					       timing.zero_copy ? "/zc" : "",
+					       timing.npu_ms, timing.total_ms,
+					       nr_hits);
 				}
 			}
 		} else if (det->verbose) {
-			printf("frame %ux%u diff_ratio=%u prefilter=%u\n",
-			       width, height, ratio, diff_hit ? 1 : 0);
+			printf("frame %ux%u diff_ratio=%u prefilter=%u cooldown=%u diff=%s\n",
+			       width, height, ratio, diff_hit ? 1 : 0,
+			       in_cooldown ? 1 : 0,
+			       used_rga_diff ? "rga2" : "cpu");
 		}
 	} else {
-		if (diff_hit) {
+		if (diff_hit && !in_cooldown) {
 			*motion = true;
 			snprintf(det->last_desc, sizeof(det->last_desc),
 				 "diff: ratio=%u/%u", ratio, det->ratio_permille);
 			if (det->capture_thumb) {
-				ss_jpeg_free(&det->last_thumb);
-				ss_jpeg_encode_nv12(ptr, width, height,
-						    hstride, vstride,
-						    SS_THUMB_WIDTH,
-						    SS_THUMB_HEIGHT,
-						    75, &det->last_thumb);
+				if (!ptr)
+					ptr = mpp_buffer_get_ptr(buf);
+				detector_capture_thumb(det, src_fd, ptr,
+						       width, height,
+						       hstride, vstride);
 			}
 		}
 		if (det->verbose)
-			printf("frame %ux%u stride=%ux%u samples=%u changed=%u ratio=%u motion=%u\n",
+			printf("frame %ux%u stride=%ux%u samples=%u changed=%u ratio=%u motion=%u diff=%s\n",
 			       width, height, hstride, vstride, samples, changed,
-			       ratio, *motion ? 1 : 0);
+			       ratio, *motion ? 1 : 0,
+			       used_rga_diff ? "rga2" : "cpu");
 	}
 
 	return 0;
 }
 
 static int decoder_drain(struct mpp_decoder *dec, struct detector *det,
-			 bool *motion)
+			 time_t now_sec, time_t next_write, bool *motion)
 {
 	int i;
 
@@ -1194,7 +1631,8 @@ static int decoder_drain(struct mpp_decoder *dec, struct detector *det,
 				return ret;
 			continue;
 		} else {
-			detector_ret = detector_frame(det, frame, &frame_motion);
+			detector_ret = detector_frame(det, frame, now_sec,
+						      next_write, &frame_motion);
 			if (detector_ret) {
 				mpp_frame_deinit(&frame);
 				return detector_ret;
@@ -1230,7 +1668,8 @@ static int decoder_put(struct mpp_decoder *dec, const uint8_t *data, size_t len)
 }
 
 static int decoder_submit(struct mpp_decoder *dec, struct detector *det,
-			  const uint8_t *data, size_t len, bool *motion)
+			  const uint8_t *data, size_t len,
+			  time_t now_sec, time_t next_write, bool *motion)
 {
 	int attempt;
 
@@ -1239,12 +1678,12 @@ static int decoder_submit(struct mpp_decoder *dec, struct detector *det,
 
 		if (!ret) {
 			dec->submitted = true;
-			return decoder_drain(dec, det, motion);
+			return decoder_drain(dec, det, now_sec, next_write, motion);
 		}
 		if (ret != -EAGAIN)
 			return ret;
 
-		ret = decoder_drain(dec, det, motion);
+		ret = decoder_drain(dec, det, now_sec, next_write, motion);
 		if (ret)
 			return ret;
 		usleep(1000);
@@ -1622,10 +2061,13 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			     const char *state_path)
 {
 	struct shm_seg segs[MAX_SEGMENTS];
-	struct frame_info frames[MAX_SEGMENTS];
+	struct shm_stream_map smap;
+	struct frame_info frames[MAX_STREAM_SLOTS];
 	struct mpp_decoder dec;
 	struct detector det;
 	struct pending_event pending[MAX_PENDING_EVENTS] = { 0 };
+	uint8_t *payload_buf = NULL;
+	size_t payload_cap = 0;
 	unsigned long long first_key = 0;
 	unsigned long long end = 0;
 	unsigned int slots = 0;
@@ -1636,6 +2078,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 	uint64_t last_decoded_frames = 0;
 	time_t next_write = 0;
 	time_t last_cfg_reload = 0;
+	time_t last_shm_verify = 0;
 	bool have_timestamp = false;
 	bool have_serial = false;
 	bool baseline_set = false;
@@ -1643,6 +2086,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 	int ret = 0;
 	int i;
 
+	memset(&smap, 0, sizeof(smap));
 	memset(&dec, 0, sizeof(dec));
 	memset(&det, 0, sizeof(det));
 	det.mode = opt->detector_mode;
@@ -1650,11 +2094,13 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 		det.mode = opt->model_path ? DET_RKNN : DET_DIFF;
 	det.threshold = opt->threshold;
 	det.ratio_permille = opt->ratio_permille;
+	det.diff_interval_ms = opt->diff_interval_ms;
 	det.npu_interval_ms = opt->npu_interval_ms;
 	det.prefilter = !opt->no_prefilter;
+	det.disable_rga = opt->no_rga;
 	det.capture_thumb = !opt->reclog_only && !opt->dry_run;
 	det.verbose = opt->verbose;
-	det.warmup_remaining = DETECTOR_WARMUP_FRAMES;
+	det.warmup_remaining = DETECTOR_WARMUP_SAMPLES;
 
 	if (det.mode == DET_RKNN) {
 		struct rknn_detector_config rcfg = {
@@ -1663,6 +2109,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			.classes_spec = opt->classes_spec,
 			.conf_threshold = opt->conf_threshold,
 			.nms_threshold = opt->nms_threshold,
+			.disable_rga = opt->no_rga,
 			.verbose = opt->verbose,
 		};
 
@@ -1673,6 +2120,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			return ret;
 		}
 	}
+	detector_init_rga(&det);
 
 	if (opt->use_native_cfg && camera_id >= 0) {
 		struct ss_native_cam_cfg ncfg;
@@ -1690,7 +2138,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 		if (ret) {
 			fprintf(stderr, "[cam %d] failed to load pending state %s: %d\n",
 				camera_id, state_path, ret);
-			rknn_detector_destroy(det.rknn);
+			detector_cleanup(&det);
 			return ret;
 		}
 		if (loaded)
@@ -1721,7 +2169,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 
 	while (!stop_requested &&
 	       (!end || (unsigned long long)time(NULL) < end)) {
-		int n, nr;
+		int nr;
 		bool discard_bootstrap_tail = false;
 		time_t loop_now = time(NULL);
 
@@ -1734,15 +2182,14 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 				apply_native_cfg_to_detector(&det, opt, &ncfg, true);
 		}
 
-		n = read_segments(segs, MAX_SEGMENTS);
-		if (n < 0) {
-			ret = n;
-			break;
-		}
-
 		if (!first_key) {
 			enum stream_codec grp_codec = CODEC_AUTO;
+			int n = read_segments(segs, MAX_SEGMENTS);
 
+			if (n < 0) {
+				ret = n;
+				break;
+			}
 			ret = select_group(segs, n, stream_group, camera_id,
 					   &first_key, &slots, &grp_codec);
 			if (ret) {
@@ -1755,6 +2202,13 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 					camera_id, stream_group);
 				break;
 			}
+			if (shm_stream_attach(segs, n, first_key, slots, &smap)) {
+				first_key = 0;
+				slots = 0;
+				usleep(100000);
+				continue;
+			}
+			last_shm_verify = loop_now;
 			if (!dec.ctx && opt->codec == CODEC_AUTO &&
 			    grp_codec != CODEC_AUTO) {
 				active_codec = grp_codec;
@@ -1765,29 +2219,30 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 					break;
 				}
 			}
-		}
-		if (!find_seg_by_key(segs, n, first_key)) {
-			first_key = 0;
-			slots = 0;
-			last_timestamp = 0;
-			have_timestamp = false;
-			have_serial = false;
-			baseline_set = false;
-			started = false;
-			free(det.prev);
-			det.prev = NULL;
-			det.prev_len = 0;
-			det.warmup_remaining = DETECTOR_WARMUP_FRAMES;
-			if (dec.ctx) {
-				dec.mpi->reset(dec.ctx);
-				dec.submitted = false;
+		} else if (loop_now - last_shm_verify >= SHM_VERIFY_SEC) {
+			last_shm_verify = loop_now;
+			if (!shm_stream_alive(&smap)) {
+				shm_stream_detach(&smap);
+				first_key = 0;
+				slots = 0;
+				last_timestamp = 0;
+				have_timestamp = false;
+				have_serial = false;
+				baseline_set = false;
+				started = false;
+				detector_reset_diff(&det);
+				if (dec.ctx) {
+					dec.mpi->reset(dec.ctx);
+					dec.submitted = false;
+				}
+				usleep(20000);
+				continue;
 			}
-			usleep(20000);
-			continue;
 		}
 
-		nr = collect_frames(segs, n, first_key, slots, frames,
-				    MAX_SEGMENTS);
+		nr = shm_stream_collect(&smap, last_timestamp,
+					baseline_set && have_timestamp,
+					frames, MAX_STREAM_SLOTS);
 		if (!baseline_set && nr > 0) {
 			baseline_set = true;
 			if (opt->bootstrap_cache) {
@@ -1806,7 +2261,6 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 		}
 		for (i = 0; i < nr; i++) {
 			struct frame_info *fi = &frames[i];
-			uint8_t *payload = NULL;
 			size_t payload_len = 0;
 			bool motion = false;
 			bool keyframe = fi->is_keyframe;
@@ -1872,7 +2326,9 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			}
 			if (!dec.ctx)
 				continue;
-			if (copy_frame_payload(fi, &payload, &payload_len)) {
+			if (copy_frame_payload_mapped(&smap, fi,
+						      &payload_buf, &payload_cap,
+						      &payload_len)) {
 				if (opt->verbose)
 					printf("[cam %d] copy_frame_payload failed ser=%u\n",
 					       camera_id, fi->hdr.serial);
@@ -1887,9 +2343,10 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 				continue;
 			}
 
-			submit_ret = decoder_submit(&dec, &det, payload, payload_len,
-						    &motion);
-			free(payload);
+			now = time(NULL);
+			submit_ret = decoder_submit(&dec, &det, payload_buf,
+						    payload_len, now,
+						    next_write, &motion);
 			if (submit_ret == -EAGAIN)
 				break;
 			if (submit_ret) {
@@ -1904,7 +2361,6 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			last_serial = fi->hdr.serial;
 			have_serial = true;
 
-			now = time(NULL);
 			if (motion && now >= next_write) {
 				ret = queue_motion(pending, camera_dir, camera_id,
 						   opt, now, opt->event_seconds,
@@ -1951,6 +2407,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 		} else if (++idle_loops >= 250) {
 			fprintf(stderr, "[cam %d] stream stalled; rediscovering SHM\n",
 				camera_id);
+			shm_stream_detach(&smap);
 			first_key = 0;
 			slots = 0;
 			last_timestamp = 0;
@@ -1959,10 +2416,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			baseline_set = false;
 			started = false;
 			idle_loops = 0;
-			free(det.prev);
-			det.prev = NULL;
-			det.prev_len = 0;
-			det.warmup_remaining = DETECTOR_WARMUP_FRAMES;
+			detector_reset_diff(&det);
 			if (dec.ctx) {
 				dec.mpi->reset(dec.ctx);
 				dec.submitted = false;
@@ -1972,14 +2426,15 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 		usleep(20000);
 	}
 
-	printf("[cam %d] stats: decoded_frames=%" PRIu64 " npu_inferences=%" PRIu64 "\n",
-	       camera_id, det.frames, det.npu_inferences);
+	printf("[cam %d] stats: decoded_frames=%" PRIu64 " diff_checks=%" PRIu64 "(rga=%" PRIu64 ") npu_inferences=%" PRIu64 "\n",
+	       camera_id, det.frames, det.diff_checks, det.diff_rga_checks,
+	       det.npu_inferences);
 
 out_cleanup:
+	free(payload_buf);
+	shm_stream_detach(&smap);
 	free_pending_all(pending);
-	ss_jpeg_free(&det.last_thumb);
-	free(det.prev);
-	rknn_detector_destroy(det.rknn);
+	detector_cleanup(&det);
 	decoder_deinit(&dec);
 	return ret;
 }
@@ -1997,8 +2452,11 @@ static int run_auto_supervisor(const struct options *opt)
 	if (opt->seconds)
 		end = (unsigned long long)time(NULL) + opt->seconds;
 
-	printf("supervisor: started (auto native mode, model=%s)\n",
-	       opt->model_path ? opt->model_path : "diff-only");
+	printf("supervisor: started v%s (auto native mode, model=%s, rga=%s, diff_ms=%u, npu_ms=%u)\n",
+	       SS_MPP_MOTIOND_VERSION,
+	       opt->model_path ? opt->model_path : "diff-only",
+	       opt->no_rga ? "off" : "auto",
+	       opt->diff_interval_ms, opt->npu_interval_ms);
 
 	while (!stop_requested &&
 	       (!end || (unsigned long long)time(NULL) < end)) {
@@ -2026,7 +2484,7 @@ static int run_auto_supervisor(const struct options *opt)
 
 		n = read_segments(segs, MAX_SEGMENTS);
 		if (n > 0)
-			nr_groups = find_groups(segs, n, groups, MAX_GROUPS);
+			nr_groups = find_groups_ex(segs, n, groups, MAX_GROUPS, true);
 		ss_camera_discover(cams, MAX_CAMERAS, &nr_cams);
 		ss_native_load_all(opt->system_db, ncfgs, MAX_CAMERAS, &nr_ncfgs);
 
@@ -2124,12 +2582,84 @@ static int run_auto_supervisor(const struct options *opt)
 	return 0;
 }
 
+static bool pidfile_already_running(const char *pidfile)
+{
+	FILE *fp;
+	int pid = 0;
+	char path[64];
+	char cmd[256];
+	int fd;
+	ssize_t n, i;
+
+	if (!pidfile || !*pidfile)
+		return false;
+	fp = fopen(pidfile, "r");
+	if (!fp)
+		return false;
+	if (fscanf(fp, "%d", &pid) != 1 || pid <= 1 || pid == (int)getpid()) {
+		fclose(fp);
+		return false;
+	}
+	fclose(fp);
+
+	if (kill((pid_t)pid, 0) != 0)
+		return false;
+
+	snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	n = read(fd, cmd, sizeof(cmd) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	for (i = 0; i < n; i++) {
+		if (cmd[i] == '\0')
+			cmd[i] = ' ';
+	}
+	cmd[n] = '\0';
+	return strstr(cmd, "ss_mpp_motiond") != NULL;
+}
+
+static void ensure_parent_dir(const char *filepath)
+{
+	char dir[PATH_MAX];
+	char *slash;
+
+	if (!filepath || !*filepath)
+		return;
+	snprintf(dir, sizeof(dir), "%s", filepath);
+	slash = strrchr(dir, '/');
+	if (!slash || slash == dir)
+		return;
+	*slash = '\0';
+	mkdir(dir, 0755);
+}
+
+static void rotate_log_if_large(const char *path)
+{
+	struct stat st;
+	char old_path[PATH_MAX];
+
+	if (!path || !*path)
+		return;
+	if (stat(path, &st) == 0 && (size_t)st.st_size >= LOG_ROTATE_BYTES) {
+		if (snprintf(old_path, sizeof(old_path), "%s.old", path) <
+		    (int)sizeof(old_path))
+			rename(path, old_path);
+	}
+}
+
 static int daemonize_process(const char *pidfile, const char *logfile)
 {
 	int pfd[2];
 	pid_t pid;
 	int fd;
 	char ack = 0;
+	const char *target_log = logfile ? logfile : DEFAULT_LOGFILE;
+
+	if (pidfile_already_running(pidfile))
+		_exit(0);
 
 	if (pipe(pfd) < 0)
 		return -errno;
@@ -2176,11 +2706,14 @@ static int daemonize_process(const char *pidfile, const char *logfile)
 			close(fd);
 	}
 
-	fd = open(logfile ? logfile : DEFAULT_LOGFILE,
-		  O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-	if (fd < 0)
+	ensure_parent_dir(target_log);
+	rotate_log_if_large(target_log);
+	fd = open(target_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		rotate_log_if_large("/var/tmp/ss_mpp_motiond.log");
 		fd = open("/var/tmp/ss_mpp_motiond.log",
 			  O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	}
 	if (fd >= 0) {
 		dup2(fd, STDOUT_FILENO);
 		dup2(fd, STDERR_FILENO);
@@ -2219,6 +2752,7 @@ static int parse_args(int argc, char **argv, struct options *opt)
 	opt->write_lag = 40;
 	opt->threshold = 16;
 	opt->ratio_permille = 3;
+	opt->diff_interval_ms = 200;
 	opt->npu_interval_ms = 500;
 	opt->conf_threshold = 0.45f;
 	opt->nms_threshold = 0.45f;
@@ -2293,11 +2827,16 @@ static int parse_args(int argc, char **argv, struct options *opt)
 		} else if (!strcmp(argv[i], "--nms") && i + 1 < argc) {
 			if (parse_float_arg(argv[++i], &opt->nms_threshold))
 				return -EINVAL;
+		} else if (!strcmp(argv[i], "--diff-interval-ms") && i + 1 < argc) {
+			if (parse_uint(argv[++i], &opt->diff_interval_ms))
+				return -EINVAL;
 		} else if (!strcmp(argv[i], "--npu-interval-ms") && i + 1 < argc) {
 			if (parse_uint(argv[++i], &opt->npu_interval_ms))
 				return -EINVAL;
 		} else if (!strcmp(argv[i], "--no-prefilter")) {
 			opt->no_prefilter = true;
+		} else if (!strcmp(argv[i], "--no-rga")) {
+			opt->no_rga = true;
 		} else if (!strcmp(argv[i], "--no-native-cfg")) {
 			opt->use_native_cfg = false;
 		} else if (!strcmp(argv[i], "--reclog-only")) {

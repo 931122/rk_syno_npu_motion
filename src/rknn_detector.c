@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "rknn_detector.h"
+#include "rk_rga.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -53,6 +54,9 @@ typedef int (*fn_rknn_inputs_set)(rknn_context, uint32_t, rknn_input[]);
 typedef int (*fn_rknn_run)(rknn_context, rknn_run_extend *);
 typedef int (*fn_rknn_outputs_get)(rknn_context, uint32_t, rknn_output[], rknn_output_extend *);
 typedef int (*fn_rknn_outputs_release)(rknn_context, uint32_t, rknn_output[]);
+typedef rknn_tensor_mem *(*fn_rknn_create_mem_from_fd)(rknn_context, int32_t, void *, uint32_t, int32_t);
+typedef int (*fn_rknn_destroy_mem)(rknn_context, rknn_tensor_mem *);
+typedef int (*fn_rknn_set_io_mem)(rknn_context, rknn_tensor_mem *, rknn_tensor_attr *);
 
 struct rknn_api_syms {
 	void *dl;
@@ -63,6 +67,9 @@ struct rknn_api_syms {
 	fn_rknn_run run;
 	fn_rknn_outputs_get outputs_get;
 	fn_rknn_outputs_release outputs_release;
+	fn_rknn_create_mem_from_fd create_mem_from_fd;
+	fn_rknn_destroy_mem destroy_mem;
+	fn_rknn_set_io_mem set_io_mem;
 };
 
 struct rknn_detector {
@@ -76,6 +83,13 @@ struct rknn_detector {
 	unsigned int in_c;
 	uint8_t *rgb_buf;
 	size_t rgb_buf_size;
+	struct rk_rga_ctx *rga;
+	struct rk_dmabuf rgb_dmabuf;
+	rknn_tensor_mem *input_mem;
+	unsigned int rga_src_w;
+	unsigned int rga_src_h;
+	bool zero_copy;
+	bool rga_failed_logged;
 	bool class_mask[RKNN_NUM_COCO_CLASSES];
 	float conf_threshold;
 	float nms_threshold;
@@ -192,6 +206,11 @@ static int load_rknn_api(struct rknn_api_syms *api, const char *lib_path)
 	LOAD_SYM(outputs_get, rknn_outputs_get);
 	LOAD_SYM(outputs_release, rknn_outputs_release);
 #undef LOAD_SYM
+
+	/* Optional zero-copy API symbols */
+	api->create_mem_from_fd = (fn_rknn_create_mem_from_fd)dlsym(api->dl, "rknn_create_mem_from_fd");
+	api->destroy_mem = (fn_rknn_destroy_mem)dlsym(api->dl, "rknn_destroy_mem");
+	api->set_io_mem = (fn_rknn_set_io_mem)dlsym(api->dl, "rknn_set_io_mem");
 
 	return 0;
 }
@@ -401,16 +420,70 @@ int rknn_detector_init(struct rknn_detector **out,
 	}
 
 	det->rgb_buf_size = (size_t)det->in_w * det->in_h * 3;
+	det->rgb_dmabuf.fd = -1;
 	det->rgb_buf = malloc(det->rgb_buf_size);
 	if (!det->rgb_buf) {
 		rknn_detector_destroy(det);
 		return -ENOMEM;
 	}
 
-	printf("rknn: model=%s input=%ux%ux%u mode=%s conf=%.2f nms=%.2f\n",
-	       cfg->model_path, det->in_w, det->in_h, det->in_c,
-	       det->want_float ? "fp32" : "int8",
-	       det->conf_threshold, det->nms_threshold);
+	if (!cfg->disable_rga && rk_rga_open(&det->rga) == 0) {
+		bool zc_ok = false;
+
+		if (det->api.create_mem_from_fd &&
+		    det->api.destroy_mem &&
+		    det->api.set_io_mem) {
+			rknn_tensor_attr io_attr = det->input_attr;
+
+			io_attr.index = 0;
+			io_attr.type = RKNN_TENSOR_UINT8;
+			io_attr.fmt = RKNN_TENSOR_NHWC;
+			io_attr.pass_through = 0;
+
+			if (rk_dmabuf_alloc(&det->rgb_dmabuf,
+					    det->rgb_buf_size, false) == 0) {
+				det->input_mem = det->api.create_mem_from_fd(
+					det->ctx, det->rgb_dmabuf.fd,
+					det->rgb_dmabuf.virt,
+					(uint32_t)det->rgb_buf_size, 0);
+				if (det->input_mem &&
+				    det->api.set_io_mem(det->ctx, det->input_mem,
+							&io_attr) == 0) {
+					det->zero_copy = true;
+					zc_ok = true;
+				} else {
+					if (det->input_mem) {
+						det->api.destroy_mem(det->ctx,
+								     det->input_mem);
+						det->input_mem = NULL;
+					}
+					rk_dmabuf_free(&det->rgb_dmabuf);
+				}
+			}
+		}
+
+		if (!zc_ok) {
+			if (rk_dmabuf_alloc(&det->rgb_dmabuf,
+					    det->rgb_buf_size, true) != 0) {
+				rk_rga_close(det->rga);
+				det->rga = NULL;
+			}
+		}
+	}
+
+	if (det->rga && det->rgb_dmabuf.fd >= 0) {
+		printf("rknn: model=%s input=%ux%ux%u mode=%s conf=%.2f nms=%.2f preproc=rga2(%s,%s,%s)\n",
+		       cfg->model_path, det->in_w, det->in_h, det->in_c,
+		       det->want_float ? "fp32" : "int8",
+		       det->conf_threshold, det->nms_threshold,
+		       det->rga->version, det->rgb_dmabuf.heap_name,
+		       det->zero_copy ? "zero-copy" : "inputs-set");
+	} else {
+		printf("rknn: model=%s input=%ux%ux%u mode=%s conf=%.2f nms=%.2f preproc=cpu\n",
+		       cfg->model_path, det->in_w, det->in_h, det->in_c,
+		       det->want_float ? "fp32" : "int8",
+		       det->conf_threshold, det->nms_threshold);
+	}
 
 	*out = det;
 	return 0;
@@ -420,12 +493,21 @@ void rknn_detector_destroy(struct rknn_detector *det)
 {
 	if (!det)
 		return;
+	if (det->input_mem && det->ctx && det->api.destroy_mem)
+		det->api.destroy_mem(det->ctx, det->input_mem);
+	rk_dmabuf_free(&det->rgb_dmabuf);
+	rk_rga_close(det->rga);
 	free(det->rgb_buf);
 	if (det->ctx && det->api.destroy)
 		det->api.destroy(det->ctx);
 	if (det->api.dl)
 		dlclose(det->api.dl);
 	free(det);
+}
+
+struct rk_rga_ctx *rknn_detector_rga_ctx(struct rknn_detector *det)
+{
+	return det ? det->rga : NULL;
 }
 
 void rknn_detector_set_conf(struct rknn_detector *det, float conf_threshold)
@@ -662,14 +744,15 @@ static float box_iou(const struct box_cand *a, const struct box_cand *b)
 	return uni > 0.0f ? inter / uni : 0.0f;
 }
 
-int rknn_detector_detect_nv12(struct rknn_detector *det,
-			      const uint8_t *nv12,
-			      unsigned int width, unsigned int height,
-			      unsigned int hstride, unsigned int vstride,
-			      struct rknn_detection *results,
-			      unsigned int max_results,
-			      unsigned int *nr_results,
-			      double *infer_ms)
+int rknn_detector_detect_nv12_dmabuf(struct rknn_detector *det,
+				     int src_fd,
+				     const uint8_t *nv12,
+				     unsigned int width, unsigned int height,
+				     unsigned int hstride, unsigned int vstride,
+				     struct rknn_detection *results,
+				     unsigned int max_results,
+				     unsigned int *nr_results,
+				     struct rknn_detect_timing *timing)
 {
 	rknn_input inputs[1];
 	rknn_output outputs[3];
@@ -677,30 +760,77 @@ int rknn_detector_detect_nv12(struct rknn_detector *det,
 	unsigned int nr_cands = 0, out_n = 0;
 	unsigned int pad_x = 0, pad_y = 0;
 	float scale = 1.0f;
-	double t0, t1;
+	double t0, t1, t2;
+	bool used_rga = false;
 	int ret;
 	unsigned int i, j;
 
-	if (!det || !nv12 || !results || !nr_results)
+	if (!det || (!nv12 && src_fd < 0) || !results || !nr_results)
 		return -EINVAL;
 	*nr_results = 0;
 
 	t0 = monotonic_ms();
-	nv12_to_rgb_letterbox(nv12, width, height, hstride, vstride,
-			      det->rgb_buf, det->in_w, det->in_h,
-			      &scale, &pad_x, &pad_y);
 
-	memset(inputs, 0, sizeof(inputs));
-	inputs[0].index = 0;
-	inputs[0].type = RKNN_TENSOR_UINT8;
-	inputs[0].size = (uint32_t)det->rgb_buf_size;
-	inputs[0].fmt = RKNN_TENSOR_NHWC;
-	inputs[0].pass_through = 0;
-	inputs[0].buf = det->rgb_buf;
+	if (det->rga && det->rgb_dmabuf.fd >= 0 && src_fd >= 0) {
+		ret = rk_rga_nv12_to_rgb_letterbox(det->rga, src_fd,
+						   width, height,
+						   hstride, vstride,
+						   &det->rgb_dmabuf,
+						   det->in_w, det->in_h,
+						   &det->rga_src_w,
+						   &det->rga_src_h,
+						   &scale, &pad_x, &pad_y);
+		if (ret == 0) {
+			used_rga = true;
+		} else if (!det->rga_failed_logged) {
+			det->rga_failed_logged = true;
+			fprintf(stderr,
+				"rga2: nv12->rgb blit failed (%d), falling back to CPU\n",
+				ret);
+		}
+	}
 
-	ret = det->api.inputs_set(det->ctx, 1, inputs);
-	if (ret < 0)
-		return -EIO;
+	if (!used_rga) {
+		if (!nv12)
+			return -EINVAL;
+		if (det->zero_copy && det->rgb_dmabuf.virt) {
+			rk_dmabuf_sync(&det->rgb_dmabuf, true, false, true);
+			nv12_to_rgb_letterbox(nv12, width, height, hstride, vstride,
+					      (uint8_t *)det->rgb_dmabuf.virt,
+					      det->in_w, det->in_h,
+					      &scale, &pad_x, &pad_y);
+			rk_dmabuf_sync(&det->rgb_dmabuf, false, false, true);
+			det->rga_src_w = 0;
+			det->rga_src_h = 0;
+		} else {
+			nv12_to_rgb_letterbox(nv12, width, height, hstride, vstride,
+					      det->rgb_buf, det->in_w, det->in_h,
+					      &scale, &pad_x, &pad_y);
+		}
+	}
+
+	t1 = monotonic_ms();
+
+	if (!det->zero_copy) {
+		memset(inputs, 0, sizeof(inputs));
+		inputs[0].index = 0;
+		inputs[0].type = RKNN_TENSOR_UINT8;
+		inputs[0].size = (uint32_t)det->rgb_buf_size;
+		inputs[0].fmt = RKNN_TENSOR_NHWC;
+		inputs[0].pass_through = 0;
+
+		if (used_rga) {
+			rk_dmabuf_sync(&det->rgb_dmabuf, true, true, false);
+			inputs[0].buf = det->rgb_dmabuf.virt;
+			ret = det->api.inputs_set(det->ctx, 1, inputs);
+			rk_dmabuf_sync(&det->rgb_dmabuf, false, true, false);
+		} else {
+			inputs[0].buf = det->rgb_buf;
+			ret = det->api.inputs_set(det->ctx, 1, inputs);
+		}
+		if (ret < 0)
+			return -EIO;
+	}
 
 	ret = det->api.run(det->ctx, NULL);
 	if (ret < 0)
@@ -761,11 +891,39 @@ int rknn_detector_detect_nv12(struct rknn_detector *det,
 		r->y2 = clamp_i32((cands[i].y2 - (float)pad_y) / scale, 0, (int32_t)height);
 	}
 
-	t1 = monotonic_ms();
-	if (infer_ms)
-		*infer_ms = t1 - t0;
+	t2 = monotonic_ms();
+	if (timing) {
+		timing->pre_ms = t1 - t0;
+		timing->npu_ms = t2 - t1;
+		timing->total_ms = t2 - t0;
+		timing->used_rga = used_rga;
+		timing->zero_copy = det->zero_copy;
+	}
 	*nr_results = out_n;
 	return 0;
+}
+
+int rknn_detector_detect_nv12(struct rknn_detector *det,
+			      const uint8_t *nv12,
+			      unsigned int width, unsigned int height,
+			      unsigned int hstride, unsigned int vstride,
+			      struct rknn_detection *results,
+			      unsigned int max_results,
+			      unsigned int *nr_results,
+			      double *infer_ms)
+{
+	struct rknn_detect_timing timing;
+	int ret;
+
+	memset(&timing, 0, sizeof(timing));
+	ret = rknn_detector_detect_nv12_dmabuf(det, -1, nv12,
+					       width, height,
+					       hstride, vstride,
+					       results, max_results,
+					       nr_results, &timing);
+	if (!ret && infer_ms)
+		*infer_ms = timing.total_ms;
+	return ret;
 }
 
 void rknn_detector_format_summary(const struct rknn_detection *results,

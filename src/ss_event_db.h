@@ -16,6 +16,9 @@ struct ss_jpeg_buf {
 	size_t cap;
 };
 
+int ss_jpeg_encode_rgb(const uint8_t *rgb,
+		       unsigned int width, unsigned int height,
+		       int quality, struct ss_jpeg_buf *out);
 int ss_jpeg_encode_nv12(const uint8_t *nv12,
 			unsigned int src_w, unsigned int src_h,
 			unsigned int hstride, unsigned int vstride,

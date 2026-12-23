@@ -19,6 +19,15 @@ struct rknn_detection {
 };
 
 struct rknn_detector;
+struct rk_rga_ctx;
+
+struct rknn_detect_timing {
+	double pre_ms;
+	double npu_ms;
+	double total_ms;
+	bool used_rga;
+	bool zero_copy;
+};
 
 struct rknn_detector_config {
 	const char *model_path;
@@ -26,6 +35,7 @@ struct rknn_detector_config {
 	const char *classes_spec;   /* NULL = default person/vehicle/pet, "all", or csv */
 	float conf_threshold;       /* default 0.45 */
 	float nms_threshold;        /* default 0.45 */
+	bool disable_rga;           /* force CPU preprocessing */
 	bool verbose;
 };
 
@@ -33,6 +43,17 @@ int rknn_detector_init(struct rknn_detector **out,
 		       const struct rknn_detector_config *cfg);
 void rknn_detector_destroy(struct rknn_detector *det);
 void rknn_detector_set_conf(struct rknn_detector *det, float conf_threshold);
+struct rk_rga_ctx *rknn_detector_rga_ctx(struct rknn_detector *det);
+
+int rknn_detector_detect_nv12_dmabuf(struct rknn_detector *det,
+				     int src_fd,
+				     const uint8_t *nv12,
+				     unsigned int width, unsigned int height,
+				     unsigned int hstride, unsigned int vstride,
+				     struct rknn_detection *results,
+				     unsigned int max_results,
+				     unsigned int *nr_results,
+				     struct rknn_detect_timing *timing);
 
 int rknn_detector_detect_nv12(struct rknn_detector *det,
 			      const uint8_t *nv12,

@@ -150,6 +150,25 @@ static void jpeg_write_cb(void *ctx, void *data, int size)
 	buf->len += (size_t)size;
 }
 
+int ss_jpeg_encode_rgb(const uint8_t *rgb,
+		       unsigned int width, unsigned int height,
+		       int quality, struct ss_jpeg_buf *out)
+{
+	int ok;
+
+	if (!rgb || !width || !height || !out)
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+	ok = stbi_write_jpg_to_func(jpeg_write_cb, out, (int)width, (int)height,
+				    3, rgb, quality > 0 ? quality : 75);
+	if (!ok || !out->data || !out->len) {
+		ss_jpeg_free(out);
+		return -EIO;
+	}
+	return 0;
+}
+
 int ss_jpeg_encode_nv12(const uint8_t *nv12,
 			unsigned int src_w, unsigned int src_h,
 			unsigned int hstride, unsigned int vstride,
