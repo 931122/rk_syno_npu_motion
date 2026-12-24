@@ -8,6 +8,7 @@
 #include "ss_reclog.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ipc.h>
+#include <sys/resource.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -30,7 +32,8 @@
 #include <mpp_packet.h>
 #include <rk_mpi.h>
 
-#define SS_MPP_MOTIOND_VERSION "1.3.0"
+#define SS_MPP_MOTIOND_VERSION "1.3.1"
+#define WORKER_NICE 5
 #define PROC_SYSVIPC_SHM "/proc/sysvipc/shm"
 #define DEFAULT_PIDFILE "/run/ss_mpp_motiond.pid"
 #define DEFAULT_LOGFILE "/var/log/surveillance/ss_mpp_motiond.log"
@@ -1028,6 +1031,40 @@ static int copy_frame_payload_mapped(const struct shm_stream_map *map,
 	return 0;
 }
 
+static void lower_worker_threads_nice(int target_nice)
+{
+	DIR *dir;
+	struct dirent *de;
+
+	/*
+	 * Rockchip rknpu driver elevates the calling thread to nice -19 during
+	 * rknn_init(), which is then inherited by MPP worker threads and can
+	 * preempt DSM's nginx/synoscgi (-10). Demoting nice to +5 requires no
+	 * elevated privileges and keeps web UI responsiveness smooth.
+	 */
+	errno = 0;
+	if (getpriority(PRIO_PROCESS, 0) < target_nice && errno == 0)
+		setpriority(PRIO_PROCESS, 0, target_nice);
+
+	dir = opendir("/proc/self/task");
+	if (!dir)
+		return;
+	while ((de = readdir(dir))) {
+		char *end = NULL;
+		long tid;
+
+		if (!isdigit((unsigned char)de->d_name[0]))
+			continue;
+		tid = strtol(de->d_name, &end, 10);
+		if (end == de->d_name || *end || tid <= 0)
+			continue;
+		errno = 0;
+		if (getpriority(PRIO_PROCESS, (id_t)tid) < target_nice && errno == 0)
+			setpriority(PRIO_PROCESS, (id_t)tid, target_nice);
+	}
+	closedir(dir);
+}
+
 static int decoder_init(struct mpp_decoder *dec, enum stream_codec codec,
 			bool error_concealment)
 {
@@ -1055,6 +1092,7 @@ static int decoder_init(struct mpp_decoder *dec, enum stream_codec codec,
 		dec->mpi->control(dec->ctx, MPP_DEC_SET_DISABLE_DPB_CHECK, &enable);
 	}
 
+	lower_worker_threads_nice(WORKER_NICE);
 	printf("mpp: initialized %s hardware decoder\n", codec_name(dec->codec));
 	return 0;
 }
@@ -1587,6 +1625,9 @@ static int detector_frame(struct detector *det, MppFrame frame,
 				width, height, hstride, vstride,
 				hits, RKNN_MAX_DETECTIONS,
 				&nr_hits, &timing);
+			errno = 0;
+			if (getpriority(PRIO_PROCESS, 0) < WORKER_NICE && errno == 0)
+				lower_worker_threads_nice(WORKER_NICE);
 			if (rret) {
 				fprintf(stderr, "rknn: detect failed (%d)\n", rret);
 			} else {
@@ -2247,6 +2288,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			return ret;
 		}
 	}
+	lower_worker_threads_nice(WORKER_NICE);
 	detector_init_rga(&det);
 
 	if (opt->use_native_cfg && camera_id >= 0) {

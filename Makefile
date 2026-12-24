@@ -17,6 +17,7 @@ LDFLAGS  += -L$(MPP_LIB) -Wl,-rpath,'$$ORIGIN/lib:$$ORIGIN/../lib:/var/packages/
 LDLIBS   += -lrockchip_mpp -lpthread -ldl -lm
 
 TARGET := ss_mpp_motiond
+CGI_TARGET := rknpu_api_cgi
 SRCS   := \
 	src/ss_mpp_motiond.c \
 	src/rknn_detector.c \
@@ -29,13 +30,16 @@ OBJS   := $(SRCS:.c=.o)
 
 .PHONY: all clean
 
-all: $(TARGET)
+all: $(TARGET) $(CGI_TARGET)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+
+$(CGI_TARGET): src/rknpu_api_cgi.c
+	$(CC) $(CFLAGS) -o $@ $< -lm
 
 %.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 clean:
-	rm -f $(TARGET) $(OBJS)
+	rm -f $(TARGET) $(CGI_TARGET) $(OBJS)

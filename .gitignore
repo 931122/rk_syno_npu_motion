@@ -1,5 +1,6 @@
 *.o
 /ss_mpp_motiond
+/rknpu_api_cgi
 /build/
 /dist/
 *.rknn

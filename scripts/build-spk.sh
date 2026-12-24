@@ -35,7 +35,15 @@ sed -i "s/__SPK_VERSION__/${VERSION}/g" \
 	"${STAGE_DIR}/target/ui/dsm_app.js"
 install -m 0755 "${REPO_DIR}/ss_mpp_motiond" "${STAGE_DIR}/target/bin/ss_mpp_motiond"
 "${CROSS_COMPILE}strip" "${STAGE_DIR}/target/bin/ss_mpp_motiond" 2>/dev/null || true
+install -m 0755 "${REPO_DIR}/rknpu_api_cgi" "${STAGE_DIR}/target/ui/api.cgi"
+"${CROSS_COMPILE}strip" "${STAGE_DIR}/target/ui/api.cgi" 2>/dev/null || true
 chmod 0755 "${STAGE_DIR}/target/bin/rk-npu-motion-ctl" "${STAGE_DIR}/target/bin/rk-npu-motion-setup.sh" "${STAGE_DIR}/target/ui/api.cgi"
+
+# Pre-compress static UI assets so nginx gzip_static serves them with zero CPU overhead
+for f in "${STAGE_DIR}/target/ui/"*.html "${STAGE_DIR}/target/ui/"*.js "${STAGE_DIR}/target/ui/"*.css; do
+	[ -f "$f" ] || continue
+	gzip -9 -k -f "$f"
+done
 
 cp -a "${MPP_PREFIX}/lib/librockchip_mpp.so"* "${STAGE_DIR}/target/lib/"
 cp -a "$RKNN_LIB" "${STAGE_DIR}/target/lib/"
