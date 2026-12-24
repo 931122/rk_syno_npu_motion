@@ -22,7 +22,7 @@ install -m 0755 -o root -g root "$CTL_SRC" "$CTL_DST"
 
 cat > "${SUDOERS_DST}.tmp" <<'EOF'
 # Minimal sudoers policy for RKNPUMotion SPK (fixed-argument commands only)
-Defaults!/usr/local/libexec/rk-npu-motion-ctl !requiretty
+Defaults!/usr/local/libexec/rk-npu-motion-ctl !requiretty, !syslog, !pam_session
 RKNPUMotion ALL=(root) NOPASSWD: /usr/local/libexec/rk-npu-motion-ctl start, /usr/local/libexec/rk-npu-motion-ctl stop, /usr/local/libexec/rk-npu-motion-ctl reload, /usr/local/libexec/rk-npu-motion-ctl status, /usr/local/libexec/rk-npu-motion-ctl check
 system ALL=(root) NOPASSWD: /usr/local/libexec/rk-npu-motion-ctl start, /usr/local/libexec/rk-npu-motion-ctl stop, /usr/local/libexec/rk-npu-motion-ctl reload, /usr/local/libexec/rk-npu-motion-ctl status, /usr/local/libexec/rk-npu-motion-ctl check
 http ALL=(root) NOPASSWD: /usr/local/libexec/rk-npu-motion-ctl start, /usr/local/libexec/rk-npu-motion-ctl stop, /usr/local/libexec/rk-npu-motion-ctl reload, /usr/local/libexec/rk-npu-motion-ctl status, /usr/local/libexec/rk-npu-motion-ctl check

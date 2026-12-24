@@ -32,7 +32,7 @@
 #include <mpp_packet.h>
 #include <rk_mpi.h>
 
-#define SS_MPP_MOTIOND_VERSION "1.3.1"
+#define SS_MPP_MOTIOND_VERSION "1.3.2"
 #define WORKER_NICE 5
 #define PROC_SYSVIPC_SHM "/proc/sysvipc/shm"
 #define DEFAULT_PIDFILE "/run/ss_mpp_motiond.pid"
@@ -48,7 +48,7 @@
 #define MAX_PENDING_RETRIES 240
 #define PENDING_STATE_VERSION "SSMPP1"
 #define FRAME_PAYLOAD_OFF 36
-#define MIN_FRAME_PAYLOAD 256
+#define MIN_FRAME_PAYLOAD 16
 #define SAMPLE_STEP 32
 #define RGA_DIFF_MIN_W 160U
 #define RGA_DIFF_MIN_H 90U
@@ -57,7 +57,9 @@
 #define DETECTOR_WARMUP_SAMPLES 5
 #define EVENT_DESC_LEN 128
 #define NATIVE_CFG_RELOAD_SEC 10
-#define SHM_VERIFY_SEC 5
+#define SHM_VERIFY_SEC 1
+#define POLL_SLEEP_ACTIVE_US 5000
+#define POLL_SLEEP_IDLE_US 10000
 
 enum stream_codec {
 	CODEC_AUTO = 0,
@@ -494,13 +496,18 @@ static uint32_t frame_actual_len(const struct frame_hdr *hdr)
 	/*
 	 * Surveillance Station SysV SHM header layout:
 	 *   +0x04 (aux_len)     = actual encoded frame byte length
-	 *   +0x08 (payload_len) = slot buffer capacity (e.g. 131072)
-	 * Feeding trailing garbage bytes past aux_len causes RK MPP rkvdec2
-	 * CABAC parser timeouts and hardware resets.
+	 *   +0x08 (payload_len) = slot buffer capacity (e.g. 131072..439117)
+	 * Still-scene HEVC P-frames can be as small as ~50-120 bytes; never
+	 * fall back to payload_len when aux_len is non-zero, or trailing
+	 * garbage bytes past aux_len will cause RK MPP rkvdec2 CABAC parser
+	 * timeouts and hardware resets.
 	 */
-	if (hdr->aux_len >= MIN_FRAME_PAYLOAD &&
-	    (hdr->payload_len == 0 || hdr->aux_len <= hdr->payload_len))
-		return hdr->aux_len;
+	if (hdr->aux_len > 0) {
+		if (hdr->aux_len >= MIN_FRAME_PAYLOAD &&
+		    (hdr->payload_len == 0 || hdr->aux_len <= hdr->payload_len))
+			return hdr->aux_len;
+		return 0;
+	}
 	return hdr->payload_len;
 }
 
@@ -885,7 +892,7 @@ static int shm_stream_attach(const struct shm_seg *segs, int n,
 			     unsigned long long first_key, unsigned int slots,
 			     struct shm_stream_map *map)
 {
-	unsigned int i;
+	unsigned int i, attached = 0;
 
 	shm_stream_detach(map);
 	if (!first_key || !slots)
@@ -895,40 +902,122 @@ static int shm_stream_attach(const struct shm_seg *segs, int n,
 
 	map->first_key = first_key;
 	for (i = 0; i < slots; i++) {
-		const struct shm_seg *seg = find_seg_by_key(segs, n, first_key + i);
+		unsigned long long key = first_key + i;
+		const struct shm_seg *seg = find_seg_by_key(segs, n, key);
 		const void *addr = NULL;
 		unsigned long long size = 0;
+		struct shm_slot_map *slot = &map->slots[map->count];
 
-		if (!seg || seg->size < 64 || seg->size > 4 * 1024 * 1024)
+		slot->key = key;
+		slot->shmid = -1;
+		slot->addr = NULL;
+		slot->size = 0;
+		map->count++;
+
+		if (!seg || seg->size < 64 || seg->size > 8 * 1024 * 1024)
 			continue;
 		if (attach_seg(seg->shmid, &addr, &size))
 			continue;
 
-		map->slots[map->count].key = seg->key;
-		map->slots[map->count].shmid = seg->shmid;
-		map->slots[map->count].addr = (const uint8_t *)addr;
-		map->slots[map->count].size = (size_t)size;
-		map->count++;
+		slot->shmid = seg->shmid;
+		slot->addr = (const uint8_t *)addr;
+		slot->size = (size_t)size;
+		attached++;
 	}
 
-	if (map->count < 2) {
+	if (attached < 2) {
 		shm_stream_detach(map);
 		return -ENOENT;
 	}
 	return 0;
 }
 
+/*
+ * sscamerad dynamically resizes individual SHM slots when a keyframe exceeds
+ * the current slot capacity by calling IPC_RMID on the old shmid and creating
+ * a larger segment under the same SysV key. Re-attaching changed slots in place
+ * prevents missed frames, decoder resets, and zombie SHM retention.
+ */
+static int shm_stream_refresh_slots(struct shm_stream_map *map,
+				    int camera_id, bool log_reattach)
+{
+	unsigned int i;
+	int reattached = 0;
+
+	if (!map || !map->count)
+		return 0;
+
+	for (i = 0; i < map->count; i++) {
+		struct shm_slot_map *slot = &map->slots[i];
+		int cur_id = shmget((key_t)slot->key, 0, 0);
+
+		if (cur_id < 0) {
+			if (slot->addr) {
+				struct shmid_ds ds;
+
+				if (shmctl(slot->shmid, IPC_STAT, &ds) < 0 ||
+				    (ds.shm_perm.mode & SHM_DEST)) {
+					shmdt(slot->addr);
+					slot->addr = NULL;
+					slot->shmid = -1;
+					slot->size = 0;
+				}
+			}
+			continue;
+		}
+
+		if (cur_id == slot->shmid && slot->addr)
+			continue;
+
+		if (slot->addr) {
+			shmdt(slot->addr);
+			slot->addr = NULL;
+			slot->shmid = -1;
+			slot->size = 0;
+		}
+
+		{
+			const void *addr = NULL;
+			unsigned long long size = 0;
+
+			if (attach_seg(cur_id, &addr, &size) == 0) {
+				if (size >= 64 && size <= 8 * 1024 * 1024) {
+					slot->shmid = cur_id;
+					slot->addr = (const uint8_t *)addr;
+					slot->size = (size_t)size;
+					reattached++;
+				} else {
+					shmdt(addr);
+				}
+			}
+		}
+	}
+
+	if (reattached > 0 && log_reattach) {
+		printf("[cam %d] reattached %d resized SHM slot(s)\n",
+		       camera_id, reattached);
+	}
+	return reattached;
+}
+
 static bool shm_stream_alive(const struct shm_stream_map *map)
 {
-	struct shmid_ds ds;
+	unsigned int i, alive = 0;
 
 	if (!map || map->count < 2)
 		return false;
-	if (shmctl(map->slots[0].shmid, IPC_STAT, &ds) < 0)
-		return false;
-	if (ds.shm_perm.mode & SHM_DEST)
-		return false;
-	return true;
+	for (i = 0; i < map->count; i++) {
+		struct shmid_ds ds;
+
+		if (!map->slots[i].addr || map->slots[i].shmid < 0)
+			continue;
+		if (shmctl(map->slots[i].shmid, IPC_STAT, &ds) < 0)
+			continue;
+		if (ds.shm_perm.mode & SHM_DEST)
+			continue;
+		alive++;
+	}
+	return alive >= 2;
 }
 
 static int shm_stream_collect(const struct shm_stream_map *map,
@@ -2239,7 +2328,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 	enum stream_codec active_codec = opt->codec;
 	uint64_t last_timestamp = 0;
 	uint32_t last_serial = 0;
-	unsigned int idle_loops = 0;
+	uint64_t last_frame_ms = monotonic_ms_u64();
 	uint64_t last_decoded_frames = 0;
 	time_t next_write = 0;
 	time_t last_cfg_reload = 0;
@@ -2340,6 +2429,8 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 	       (!end || (unsigned long long)time(NULL) < end)) {
 		int nr;
 		bool discard_bootstrap_tail = false;
+		bool immediate_retry = false;
+		bool refreshed_in_loop = false;
 		time_t loop_now = time(NULL);
 
 		if (opt->use_native_cfg && camera_id >= 0 &&
@@ -2378,6 +2469,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 				continue;
 			}
 			last_shm_verify = loop_now;
+			last_frame_ms = monotonic_ms_u64();
 			if (!dec.ctx && opt->codec == CODEC_AUTO &&
 			    grp_codec != CODEC_AUTO) {
 				active_codec = grp_codec;
@@ -2390,6 +2482,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			}
 		} else if (loop_now - last_shm_verify >= SHM_VERIFY_SEC) {
 			last_shm_verify = loop_now;
+			shm_stream_refresh_slots(&smap, camera_id, true);
 			if (!shm_stream_alive(&smap)) {
 				shm_stream_detach(&smap);
 				first_key = 0;
@@ -2399,6 +2492,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 				have_serial = false;
 				baseline_set = false;
 				started = false;
+				last_frame_ms = monotonic_ms_u64();
 				detector_reset_diff(&det);
 				if (dec.ctx) {
 					dec.mpi->reset(dec.ctx);
@@ -2479,6 +2573,17 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			}
 			if (started && have_serial &&
 			    fi->hdr.serial != last_serial + 1 && !keyframe) {
+				/*
+				 * Before resetting rkvdec2, check if sscamerad resized any
+				 * SHM slot in place (IPC_RMID + shmget under same key).
+				 * If reattached, re-collect immediately to recover the missing frame.
+				 */
+				if (!refreshed_in_loop &&
+				    shm_stream_refresh_slots(&smap, camera_id, true) > 0) {
+					refreshed_in_loop = true;
+					immediate_retry = true;
+					break;
+				}
 				if (opt->verbose)
 					printf("[cam %d] gap %u -> %u, resetting decoder\n",
 					       camera_id, last_serial, fi->hdr.serial);
@@ -2498,6 +2603,12 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			if (copy_frame_payload_mapped(&smap, fi,
 						      &payload_buf, &payload_cap,
 						      &payload_len)) {
+				if (!refreshed_in_loop &&
+				    shm_stream_refresh_slots(&smap, camera_id, true) > 0) {
+					refreshed_in_loop = true;
+					immediate_retry = true;
+					break;
+				}
 				if (opt->verbose)
 					printf("[cam %d] copy_frame_payload failed ser=%u\n",
 					       camera_id, fi->hdr.serial);
@@ -2572,31 +2683,37 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 			break;
 		}
 
-		if (!started) {
-			idle_loops = 0;
-		} else if (det.frames != last_decoded_frames) {
-			last_decoded_frames = det.frames;
-			idle_loops = 0;
-		} else if (++idle_loops >= 250) {
-			fprintf(stderr, "[cam %d] stream stalled; rediscovering SHM\n",
-				camera_id);
-			shm_stream_detach(&smap);
-			first_key = 0;
-			slots = 0;
-			last_timestamp = 0;
-			have_timestamp = false;
-			have_serial = false;
-			baseline_set = false;
-			started = false;
-			idle_loops = 0;
-			detector_reset_diff(&det);
-			if (dec.ctx) {
-				dec.mpi->reset(dec.ctx);
-				dec.submitted = false;
+		{
+			uint64_t now_ms = monotonic_ms_u64();
+			uint64_t stall_limit_ms = started ? 8000ULL : 20000ULL;
+
+			if (det.frames != last_decoded_frames) {
+				last_decoded_frames = det.frames;
+				last_frame_ms = now_ms;
+			} else if (first_key && now_ms - last_frame_ms >= stall_limit_ms) {
+				fprintf(stderr,
+					"[cam %d] stream stalled (%s, %llums); rediscovering SHM\n",
+					camera_id, started ? "no-frames" : "no-keyframe",
+					(unsigned long long)(now_ms - last_frame_ms));
+				shm_stream_detach(&smap);
+				first_key = 0;
+				slots = 0;
+				last_timestamp = 0;
+				have_timestamp = false;
+				have_serial = false;
+				baseline_set = false;
+				started = false;
+				last_frame_ms = now_ms;
+				detector_reset_diff(&det);
+				if (dec.ctx) {
+					dec.mpi->reset(dec.ctx);
+					dec.submitted = false;
+				}
 			}
 		}
 
-		usleep(20000);
+		if (!immediate_retry)
+			usleep(nr > 0 ? POLL_SLEEP_ACTIVE_US : POLL_SLEEP_IDLE_US);
 	}
 
 	printf("[cam %d] stats: decoded_frames=%" PRIu64 " diff_checks=%" PRIu64 "(rga=%" PRIu64 ") npu_inferences=%" PRIu64 "\n",
