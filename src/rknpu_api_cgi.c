@@ -25,6 +25,8 @@
 #define PKG_TARGET "/var/packages/" PKG_NAME "/target"
 #define CONFIG_FILE PKG_VAR "/config.conf"
 #define DEFAULT_CONFIG_FILE PKG_TARGET "/etc/config.conf.default"
+#define RUN_STATUS_FILE "/run/rk-npu-motion/ss_mpp_motiond.status.json"
+#define RUN_PID_FILE "/run/rk-npu-motion/ss_mpp_motiond.pid"
 #define STATUS_FILE "/var/log/surveillance/ss_mpp_motiond.status.json"
 #define PID_FILE "/var/log/surveillance/ss_mpp_motiond.pid"
 #define LEGACY_PID_FILE "/run/ss_mpp_motiond.pid"
@@ -794,22 +796,26 @@ static void sb_append_system_metrics(struct sbuf *sb)
 
 static void sb_append_status_file(struct sbuf *sb)
 {
+	const char *path = RUN_STATUS_FILE;
 	struct stat st;
 	int fd;
 	char *buf;
 	ssize_t n;
 	size_t s = 0, e;
 
-	if (stat(STATUS_FILE, &st) != 0 || st.st_size <= 2 || st.st_size > 262144) {
-		sb_adds(sb, "null");
-		return;
+	if (stat(path, &st) != 0 || st.st_size <= 2 || st.st_size > 262144) {
+		path = STATUS_FILE;
+		if (stat(path, &st) != 0 || st.st_size <= 2 || st.st_size > 262144) {
+			sb_adds(sb, "null");
+			return;
+		}
 	}
 	buf = malloc((size_t)st.st_size + 1);
 	if (!buf) {
 		sb_adds(sb, "null");
 		return;
 	}
-	fd = open(STATUS_FILE, O_RDONLY | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		free(buf);
 		sb_adds(sb, "null");
@@ -837,7 +843,9 @@ static void sb_append_status_file(struct sbuf *sb)
 
 static void sb_append_daemon_status(struct sbuf *sb, bool check_auth)
 {
-	int pid = check_pid_running(PID_FILE);
+	int pid = check_pid_running(RUN_PID_FILE);
+	if (!pid)
+		pid = check_pid_running(PID_FILE);
 	int legacy_pid = pid ? 0 : check_pid_running(LEGACY_PID_FILE);
 	bool running = (pid > 0 || legacy_pid > 0);
 	char ctl_msg[256] = "";

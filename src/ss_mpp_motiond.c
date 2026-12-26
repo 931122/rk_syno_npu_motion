@@ -32,13 +32,15 @@
 #include <mpp_packet.h>
 #include <rk_mpi.h>
 
-#define SS_MPP_MOTIOND_VERSION "1.3.2"
+#define SS_MPP_MOTIOND_VERSION "1.3.4"
 #define WORKER_NICE 5
 #define PROC_SYSVIPC_SHM "/proc/sysvipc/shm"
-#define DEFAULT_PIDFILE "/run/ss_mpp_motiond.pid"
+#define RUNTIME_TMPFS_DIR "/run/rk-npu-motion"
+#define DEFAULT_PIDFILE "/run/rk-npu-motion/ss_mpp_motiond.pid"
 #define DEFAULT_LOGFILE "/var/log/surveillance/ss_mpp_motiond.log"
 #define DEFAULT_CLASSES "person,bicycle,car,motorcycle,bus,truck,cat,dog"
 #define LOG_ROTATE_BYTES (4U * 1024U * 1024U)
+#define LOG_ROTATE_CHECK_SEC 30
 #define MAX_SEGMENTS 1024
 #define MAX_GROUPS 64
 #define MAX_CAMERAS 64
@@ -2246,16 +2248,102 @@ static int resolve_camera(const struct options *opt, char *camera_dir,
 	return 0;
 }
 
+static const char *runtime_state_dir(void)
+{
+	static char fallback_dir[128];
+	struct stat st;
+
+	if (stat(RUNTIME_TMPFS_DIR, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    access(RUNTIME_TMPFS_DIR, W_OK | X_OK) == 0)
+		return RUNTIME_TMPFS_DIR;
+	if (mkdir(RUNTIME_TMPFS_DIR, 0755) == 0) {
+		chmod(RUNTIME_TMPFS_DIR, 0755);
+		return RUNTIME_TMPFS_DIR;
+	}
+
+	snprintf(fallback_dir, sizeof(fallback_dir), "/tmp/rk-npu-motion-%u",
+		 (unsigned int)geteuid());
+	if (stat(fallback_dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    access(fallback_dir, W_OK | X_OK) == 0)
+		return fallback_dir;
+	if (mkdir(fallback_dir, 0755) == 0) {
+		chmod(fallback_dir, 0755);
+		return fallback_dir;
+	}
+	return "/var/tmp";
+}
+
+static void rotate_active_log_if_large(const char *path)
+{
+	struct stat st;
+	char old_path[PATH_MAX + 8];
+	uint8_t buf[32768];
+	int src_fd, dst_fd;
+	ssize_t n;
+	bool copy_ok = true;
+
+	if (!path || !*path)
+		return;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    (size_t)st.st_size < LOG_ROTATE_BYTES)
+		return;
+	if (snprintf(old_path, sizeof(old_path), "%s.old", path) >=
+	    (int)sizeof(old_path))
+		return;
+
+	fflush(stdout);
+	fflush(stderr);
+
+	src_fd = open(path, O_RDWR | O_CLOEXEC);
+	if (src_fd < 0)
+		return;
+	dst_fd = open(old_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (dst_fd < 0) {
+		close(src_fd);
+		return;
+	}
+
+	while ((n = read(src_fd, buf, sizeof(buf))) > 0) {
+		size_t off = 0;
+
+		while (off < (size_t)n) {
+			ssize_t w = write(dst_fd, buf + off, (size_t)n - off);
+
+			if (w < 0) {
+				if (errno == EINTR)
+					continue;
+				copy_ok = false;
+				break;
+			}
+			off += (size_t)w;
+		}
+		if (!copy_ok)
+			break;
+	}
+	if (n < 0)
+		copy_ok = false;
+	close(dst_fd);
+
+	if (copy_ok && ftruncate(src_fd, 0) == 0) {
+		close(src_fd);
+		printf("log rotated in-place: %s (%lld bytes -> %s)\n",
+		       path, (long long)st.st_size, old_path);
+		return;
+	}
+	close(src_fd);
+}
+
 static void worker_stat_path(int cam_id, char *buf, size_t len)
 {
-	snprintf(buf, len, "/var/tmp/ss_mpp_motiond.cam%d.stat", cam_id);
+	snprintf(buf, len, "%s/ss_mpp_motiond.cam%d.stat",
+		 runtime_state_dir(), cam_id);
 }
 
 static void worker_write_stat(int cam_id, const struct mpp_decoder *dec,
 			      const struct detector *det,
 			      const struct options *opt)
 {
-	char path[128], tmp[144];
+	char path[PATH_MAX], tmp[PATH_MAX + 32];
 	FILE *fp;
 	float eff_conf;
 
@@ -2334,7 +2422,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 	time_t last_cfg_reload = 0;
 	time_t last_shm_verify = 0;
 	time_t last_stat_write = 0;
-	char stat_file[128] = "";
+	char stat_file[PATH_MAX] = "";
 	bool have_timestamp = false;
 	bool have_serial = false;
 	bool baseline_set = false;
@@ -2685,7 +2773,7 @@ static int run_camera_worker(const struct options *opt, const char *camera_dir,
 
 		{
 			uint64_t now_ms = monotonic_ms_u64();
-			uint64_t stall_limit_ms = started ? 8000ULL : 20000ULL;
+			uint64_t stall_limit_ms = started ? 20000ULL : 40000ULL;
 
 			if (det.frames != last_decoded_frames) {
 				last_decoded_frames = det.frames;
@@ -2944,7 +3032,7 @@ static int load_config_file(const char *path, struct options *opt)
 
 static bool read_worker_stat(int cam_id, struct worker_stat *st)
 {
-	char path[128], line[256];
+	char path[PATH_MAX], line[256];
 	FILE *fp;
 
 	memset(st, 0, sizeof(*st));
@@ -3154,15 +3242,54 @@ static bool config_mtime_changed(const char *path, time_t *last_mtime,
 	return false;
 }
 
+static const char *redirect_status_file_to_tmpfs(const char *orig_path,
+						 char *tmpfs_buf, size_t len)
+{
+	const char *rdir;
+	char link_target[PATH_MAX];
+	ssize_t rl;
+
+	if (!orig_path || !*orig_path)
+		return orig_path;
+	if (!strncmp(orig_path, "/run/", 5) || !strncmp(orig_path, "/tmp/", 5))
+		return orig_path;
+
+	rdir = runtime_state_dir();
+	if (!strncmp(rdir, "/var/", 5))
+		return orig_path;
+	if (snprintf(tmpfs_buf, len, "%s/ss_mpp_motiond.status.json", rdir) >=
+	    (int)len)
+		return orig_path;
+
+	rl = readlink(orig_path, link_target, sizeof(link_target) - 1);
+	if (rl > 0) {
+		link_target[rl] = '\0';
+		if (!strcmp(link_target, tmpfs_buf))
+			return tmpfs_buf;
+	}
+
+	unlink(orig_path);
+	if (symlink(tmpfs_buf, orig_path) == 0)
+		return tmpfs_buf;
+	return orig_path;
+}
+
 static int run_auto_supervisor(const struct options *base_opt)
 {
 	struct auto_worker workers[MAX_CAMERAS];
 	struct options cur_opt = *base_opt;
+	char status_tmpfs_path[PATH_MAX];
+	const char *effective_status_file;
 	unsigned long long end = 0;
 	time_t started_at = time(NULL);
+	time_t last_log_check = started_at;
 	time_t cfg_mtime = 0;
 	long cfg_nsec = 0;
 	int i;
+
+	effective_status_file = redirect_status_file_to_tmpfs(
+		cur_opt.status_file, status_tmpfs_path, sizeof(status_tmpfs_path));
+	cur_opt.status_file = effective_status_file;
 
 	if (cur_opt.classes_buf[0])
 		cur_opt.classes_spec = cur_opt.classes_buf;
@@ -3219,6 +3346,7 @@ static int run_auto_supervisor(const struct options *base_opt)
 
 				load_config_file(cur_opt.config_path, &next_opt);
 				cur_opt = next_opt;
+				cur_opt.status_file = effective_status_file;
 				if (cur_opt.classes_buf[0])
 					cur_opt.classes_spec = cur_opt.classes_buf;
 				printf("supervisor: reloaded config %s (enabled=%u detector=%s rga=%s diff_ms=%u npu_ms=%u cooldown=%u classes=%s force_cams=%s exclude_cams=%s)\n",
@@ -3317,7 +3445,8 @@ static int run_auto_supervisor(const struct options *base_opt)
 					signal(SIGHUP, SIG_IGN);
 					child_opt.seconds = 0;
 					snprintf(st_path, sizeof(st_path),
-						 "/var/tmp/ss_mpp_motiond.cam%d.pending",
+						 "%s/ss_mpp_motiond.cam%d.pending",
+						 runtime_state_dir(),
 						 ncfgs[i].cam_id);
 					_exit(run_camera_worker(&child_opt,
 								cam_dir,
@@ -3353,6 +3482,15 @@ static int run_auto_supervisor(const struct options *base_opt)
 
 		write_supervisor_status_json(&cur_opt, started_at, workers,
 					     groups, nr_groups, ncfgs, nr_ncfgs);
+
+		if (cur_opt.daemonize) {
+			time_t now_chk = time(NULL);
+			if (now_chk - last_log_check >= LOG_ROTATE_CHECK_SEC) {
+				last_log_check = now_chk;
+				rotate_active_log_if_large(
+					cur_opt.logfile ? cur_opt.logfile : DEFAULT_LOGFILE);
+			}
+		}
 
 		for (i = 0; i < 20 && !stop_requested && !reload_requested; i++) {
 			if (end && (unsigned long long)time(NULL) >= end)
@@ -3781,7 +3919,8 @@ int main(int argc, char **argv)
 		state_path = opt.state_file;
 	} else {
 		n = snprintf(default_state_path, sizeof(default_state_path),
-			     "/var/tmp/ss_mpp_motiond.%08" PRIx32 ".pending",
+			     "%s/ss_mpp_motiond.%08" PRIx32 ".pending",
+			     runtime_state_dir(),
 			     camera_path_hash(camera_dir));
 		if (n < 0 || (size_t)n >= sizeof(default_state_path)) {
 			fprintf(stderr, "pending state path is too long\n");

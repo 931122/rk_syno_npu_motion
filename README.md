@@ -99,9 +99,10 @@ Surveillance Station system.db (原生摄像头 / 动作检测配置)
   - 帧差预筛与 320×180 事件缩略图同样卸载至 RGA2，彻底消灭 ARM64 CPU 读取 write-combine DMA 内存的停顿；
   - 冷却期（`--cooldown`，默认 30s）内自动跳过必然丢弃的冗余 NPU 推理与缩略图编码，防止单路持续触发挤占多路 NPU 算力；
   - 支持 `--diff-interval-ms N`（默认 `200`，即 5Hz 帧差）与 `--no-rga` 参数。
-- **不新增独立 systemd 服务（套件 Drop-in 钩子 + 防重入 + 日志轮转）**：
-  - 通过 `/etc/systemd/system/pkgctl-SurveillanceStation.service.d/ss-mpp-motiond.conf` 挂载到套件原有服务（兼容 DSM `systemd 219` `Type=oneshot`），随 Surveillance Station 套件同启同停，套件升级不覆盖；
-  - 守护进程自带 PID 防重入检查与 4 MiB 自动日志轮转（`.old`），长期运行不爆盘。
+- **低写放大与长期稳态运行优化（v1.3.2–v1.3.4）**：
+  - **动态 SHM 槽位热重挂与超长 GOP 容错**：当 Surveillance Station 码率突增动态重建单个 SHM 槽位时秒级热重挂（0 僵尸 SHM 泄漏），兼容 H.265+ 极小静止 P 帧与超长关键帧间隔；
+  - **`tmpfs` 内存态状态同步（削减 ~88% 系统盘写 IOPS）**：高频刷新的 `cam*.stat`、`status.json`、`pid` 与重试队列统一落入 `/run/rk-npu-motion`（`tmpfs`），`/var/log/surveillance/ss_mpp_motiond.status.json` 自动建立兼容软链，避免每秒唤醒系统盘；
+  - **在线无损日志轮转**：守护进程既支持启动时轮转，也支持长期运行期间满 4 MiB 在线截断归档至 `.old`，长期运行不爆盘。
 - **支持 HEVC (H.265) / H.264 自动切换**：自动探测 Annex-B NAL 头初始化对应 MPP 硬解器，解决群晖默认 H.264 扩展包无法软件检测 H.265 摄像头的问题。
 - **附带 Rockchip MPP DMA 缓存一致性补丁**：详见 [patches/mpp-drm-uncached-fallback.patch](patches/mpp-drm-uncached-fallback.patch)，解决无 `/dev/dma_heap/system-uncached` 的 Linux 5.10 内核上 `rkvdec2` 反复 `force_dequeue` / `cru reset` 的问题（Release 预编译包中的 `librockchip_mpp.so` 已内置该补丁）。
 
